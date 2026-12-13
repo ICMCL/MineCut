@@ -1,0 +1,37 @@
+# 本机私有配置、第三方单文件与运行状态
+config/minecut.local.json
+config/mcvideo.local.json
+config/.launch_state.json
+config/.mc_session.json
+tools/flashback-director-mcp.mjs
+.vscode/mcp.json
+
+# 媒体与剪辑产物（体积大，不入库）
+replays/
+renders/
+outputs/
+badges/
+voice/
+cache/
+work/
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.wav
+*.zip
+
+# Python / Frontend 构建、测试缓存与 OS 临时文件
+.venv/
+web/node_modules/
+web/.vite/
+src/minecut/static/
+*.egg-info/
+src/*.egg-info/
+dist/
+build/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+Thumbs.db

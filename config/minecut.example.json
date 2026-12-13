@@ -1,0 +1,24 @@
+{
+  "gameDir": "",
+  "modsDir": "",
+  "language": "en_us",
+  "forceWindowed": true,
+  "modPrefixes": [
+    "flashback"
+  ],
+  "maxMemory": "4G",
+  "windowWidth": 1280,
+  "windowHeight": 720,
+  "ffmpegPath": "ffmpeg",
+  "ffprobePath": "ffprobe",
+  "asr": {
+    "backend": "faster-whisper",
+    "model": "small",
+    "modelDir": "",
+    "sherpaType": "auto",
+    "language": "zh",
+    "device": "cpu",
+    "computeType": "int8",
+    "customWords": []
+  }
+}

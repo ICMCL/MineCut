@@ -1,0 +1,1447 @@
+"""Comprehensive regression & E2E tests for MineCut (`mcut`)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+import requests
+import uvicorn
+
+from minecut import badges, config, launcher, prepare, studio, video, voice
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _make_synthetic_replay_zip(
+    zip_path: Path,
+    mc_id: str = "TestPlayer",
+    uid: str | None = None,
+    include_arcade_meta: bool = True,
+    mc_version: str = "1.21.4",
+    extra_profiles: list[tuple[str, str]] | None = None,
+) -> str:
+    """Create a minimal valid Flashback zip with metadata, embedded profile token, and voice PCM packets."""
+    uid = uid or str(uuid.uuid4())
+    uid_hex = uid.replace("-", "")
+    tex_payload = json.dumps(
+        {
+            "profileId": uid_hex,
+            "profileName": mc_id,
+            "textures": {"SKIN": {"url": ""}},
+        }
+    ).encode("utf-8")
+    tex_b64 = base64.b64encode(tex_payload)
+
+    actions = [
+        "flashback:action/next_tick",
+        voice.VOICE_ACTION_RAW,
+    ]
+    buf = bytearray()
+    buf.extend(struct.pack(">I", 0xD780E884))
+    buf.extend(_varint(len(actions)))
+    for a in actions:
+        ab = a.encode("utf-8")
+        buf.extend(_varint(len(ab)))
+        buf.extend(ab)
+    buf.extend(struct.pack(">I", 0))
+
+    pcm_be = struct.pack(">960h", *([1200, -1200] * 480))
+    voice_payload = uuid.UUID(uid).bytes + _varint(960) + pcm_be
+    for _ in range(3):
+        buf.extend(_varint(0))
+        buf.extend(struct.pack(">I", 0))
+    buf.extend(_varint(1))
+    buf.extend(struct.pack(">I", len(voice_payload)))
+    buf.extend(voice_payload)
+    buf.extend(b" " + tex_b64 + b" ")
+    for extra_id, extra_uid in extra_profiles or []:
+        ex_payload = json.dumps(
+            {
+                "profileId": extra_uid.replace("-", ""),
+                "profileName": extra_id,
+                "textures": {"SKIN": {"url": ""}},
+            }
+        ).encode("utf-8")
+        buf.extend(b" " + base64.b64encode(ex_payload) + b" ")
+
+    meta = {
+        "version_string": mc_version,
+        "world_name": "TestWorld",
+        "total_ticks": 40,
+        "chunks": {"c0.flashback": 40},
+    }
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("metadata.json", json.dumps(meta))
+        if include_arcade_meta:
+            arcade = {
+                "name": mc_id,
+                "location": f"players/{uid}",
+                "settings": {"record_voice_chat": True, "compress_voice_chat_data": False},
+            }
+            zf.writestr("arcade_replay_meta.json", json.dumps(arcade))
+        zf.writestr("c0.flashback", bytes(buf))
+    return uid
+
+
+def _run_mcut(*args: str, cwd: Path, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if "MINECUT_CONFIG" not in (env_extra or {}):
+        # Isolate CLI subprocesses from host config/minecut.local.json
+        env["MINECUT_CONFIG"] = str(cwd / "__isolated_global_config__.json")
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [sys.executable, "-m", "minecut", *args],
+        cwd=str(cwd),
+        env=env,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+    )
+
+
+class TestMineCutCore(unittest.TestCase):
+    def test_format_ass_time_rollover(self) -> None:
+        self.assertEqual(voice.format_ass_time(0.0), "0:00:00.00")
+        self.assertEqual(voice.format_ass_time(59.999), "0:01:00.00")
+        self.assertEqual(voice.format_ass_time(3599.999), "1:00:00.00")
+        self.assertEqual(voice.format_ass_time(-1.5), "0:00:00.00")
+
+    def test_voice_light_scan_date_prefix_guard_and_extract(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="minecut_voice_") as tmp:
+            tdir = Path(tmp)
+            zpath = tdir / "Alice_2026-01-01.zip"
+            uid = _make_synthetic_replay_zip(zpath, mc_id="Alice")
+
+            # Light scan should succeed without decoding voice chunks
+            light = voice.inspect_replay_light(zpath)
+            self.assertEqual(light["mc_version"], "1.21.4")
+            self.assertEqual(light["world_name"], "TestWorld")
+            self.assertEqual(light["arcade_meta"]["name"], "Alice")
+
+            # Date-prefixed zip without arcade metadata must flag owner_unresolved
+            date_zip = tdir / "2026-04-08_19-30-00.zip"
+            _make_synthetic_replay_zip(date_zip, mc_id="Alice", uid=uid, include_arcade_meta=False)
+            with zipfile.ZipFile(date_zip, "r") as zf:
+                owner_res = voice.parse_owner_from_replay(zf, date_zip)
+            self.assertEqual(owner_res["mc_id"], "")
+            self.assertTrue(owner_res["owner_unresolved"])
+
+            proj_path = tdir / "project.json"
+            proj_path.write_text(
+                json.dumps(
+                    {
+                        "players": [
+                            {
+                                "mc_id": "Alice",
+                                "uuid": uid,
+                                "nickname": "阿丽",
+                                "aliases": ["丽丽"],
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # Default extract exports segmented WAVs (not full bloated tracks)
+            manifest, manifest_path = voice.run_extract_core(
+                replay_path=zpath,
+                output_dir=tdir / "voice",
+                project_path=proj_path,
+            )
+            self.assertTrue(manifest_path.exists())
+            self.assertEqual(len(manifest["tracks"]), 1)
+            self.assertEqual(manifest["tracks"][0]["nickname"], "阿丽")
+            self.assertGreaterEqual(len(manifest["tracks"][0]["segments"]), 1)
+            self.assertTrue(Path(manifest["tracks"][0]["segments"][0]["wav_path"]).exists())
+
+            vocab = voice.build_vocab_context(proj_path, extra_words=["破壁"])
+            self.assertIn("阿丽", vocab["priority_words"])
+            self.assertIn("丽丽", vocab["priority_words"])
+            self.assertIn("破壁", vocab["normal_words"])
+
+            tr_path = tdir / "voice" / "subtitles.json"
+            tr_path.write_text(
+                json.dumps(
+                    {
+                        "subtitles": [
+                            {
+                                "start": 1.0,
+                                "end": 3.0,
+                                "speaker": uid,
+                                "color": "#E53935",
+                                "text": "快拿末影珍珠",
+                            },
+                            {
+                                "start": 1.5,
+                                "end": 3.5,
+                                "speaker": "Bob",
+                                "nickname": "小博",
+                                "color": "#1E88E5",
+                                "text": "来了来了",
+                            },
+                            {
+                                "start": 4.0,
+                                "end": 5.0,
+                                "speaker": uid,
+                                "text": "未指定颜色默认白色",
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            ass_path = tdir / "voice" / "subtitles.ass"
+            res = voice.generate_ass_core(tr_path, ass_path, project_path=proj_path)
+            self.assertEqual(res["dialogue_count"], 3)
+            self.assertEqual(res["missing_color_count"], 1)
+            ass_text = ass_path.read_text(encoding="utf-8-sig")
+            self.assertIn("阿丽：", ass_text)
+            self.assertIn("&H003539E5", ass_text)
+            self.assertIn("小博：", ass_text)
+            self.assertIn("&H00E5881E", ass_text)
+            self.assertIn("&H00FFFFFF", ass_text)
+
+    def test_external_project_lifecycle_and_safe_timeline_init(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="minecut_ext_") as tmp:
+            tmp_root = Path(tmp)
+            proj = tmp_root / "ep01"
+            proj.mkdir()
+
+            # Legacy `scan` and `configure` subcommands must be removed
+            self.assertNotEqual(_run_mcut("scan", cwd=proj).returncode, 0)
+            self.assertNotEqual(_run_mcut("configure", cwd=proj).returncode, 0)
+
+            # 1. `mcut init -i <zip>` moves source zip by default, outputs full scan summary,
+            #    and auto-includes co-playing teammates without their own zip
+            ext_zip1 = tmp_root / "Steve_2026-01-01.zip"
+            alex_uid = str(uuid.uuid4())
+            _make_synthetic_replay_zip(
+                ext_zip1,
+                mc_id="Steve",
+                mc_version="1.21.4",
+                extra_profiles=[("Alex", alex_uid)],
+            )
+            r_init1 = _run_mcut("init", "-i", str(ext_zip1), cwd=proj)
+            self.assertEqual(r_init1.returncode, 0, r_init1.stderr)
+            init1 = json.loads(r_init1.stdout)
+            self.assertFalse(ext_zip1.exists(), "default -i must move the source zip")
+            self.assertTrue((proj / "replays" / "Steve_2026-01-01.zip").exists())
+            self.assertEqual(init1["mc_version"], "1.21.4")
+            self.assertEqual(init1["replay_count"], 1)
+            self.assertEqual(init1["replays"][0]["owner_mc_id"], "Steve")
+            self.assertEqual(init1["player_count"], 2)
+
+            proj_json = json.loads((proj / "project.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(proj_json.keys()), {"mc_version", "players", "notes"})
+            self.assertTrue((proj / "config.json").is_file(), "mcut init must create isolated project config.json")
+            proj_cfg1 = json.loads((proj / "config.json").read_text(encoding="utf-8"))
+            self.assertIn("asr", proj_cfg1)
+            by_id = {p["mc_id"]: p for p in proj_json["players"]}
+            self.assertEqual(by_id["Steve"]["names"], ["Steve"])
+            self.assertEqual(by_id["Steve"]["replay_zip"], "replays/Steve_2026-01-01.zip")
+            self.assertEqual(by_id["Alex"]["replay_zip"], "")
+            self.assertTrue((proj / by_id["Alex"]["avatar_path"]).exists())
+            self.assertNotIn("skin_notes", by_id["Steve"])
+            self.assertNotIn("badge_path", by_id["Steve"])
+            self.assertEqual(list((proj / "badges").glob("*.png")), [])
+
+            # 2. Agent edits project.json (`names`) & isolated project config.json (`gameDir`, `maxMemory`);
+            #    re-running `mcut init -i <zip2> --copy` preserves both and keeps source zip
+            by_id["Steve"]["names"] = ["阿史", "史蒂夫", "老史"]
+            by_id["Alex"]["names"] = ["阿莱", "小莱"]
+            (proj / "project.json").write_text(json.dumps(proj_json, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            fake_gd = tmp_root / "custom_mc_dir"
+            fake_gd.mkdir()
+            proj_cfg1["gameDir"] = str(fake_gd)
+            proj_cfg1["maxMemory"] = "8G"
+            (proj / "config.json").write_text(json.dumps(proj_cfg1, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            ext_zip2 = tmp_root / "Alex_2026-01-01.zip"
+            _make_synthetic_replay_zip(ext_zip2, mc_id="Alex", uid=alex_uid, mc_version="1.21.4")
+            r_init2 = _run_mcut("init", "-i", str(ext_zip2), "--copy", cwd=proj)
+            self.assertEqual(r_init2.returncode, 0, r_init2.stderr)
+            self.assertTrue(ext_zip2.exists(), "--copy must preserve source zip")
+            self.assertTrue((proj / "replays" / "Alex_2026-01-01.zip").exists())
+
+            proj_json2 = json.loads((proj / "project.json").read_text(encoding="utf-8"))
+            proj_cfg2 = json.loads((proj / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(proj_cfg2["gameDir"], str(fake_gd))
+            self.assertEqual(proj_cfg2["maxMemory"], "8G")
+            by_id2 = {p["mc_id"]: p for p in proj_json2["players"]}
+            self.assertEqual(by_id2["Steve"]["names"], ["阿史", "史蒂夫", "老史"])
+            self.assertEqual(by_id2["Alex"]["names"], ["阿莱", "小莱"])
+            self.assertEqual(by_id2["Alex"]["replay_zip"], "replays/Alex_2026-01-01.zip")
+
+            # Verify removed commands (scan / configure / config) are no longer registered
+            for removed in ("scan", "configure", "config"):
+                r_rem = _run_mcut(removed, cwd=proj)
+                self.assertNotEqual(r_rem.returncode, 0)
+
+            # On-demand badge render with explicit --player (matching mc_id or any name/alias) & --color
+            r_b1 = _run_mcut("badge", "render", "--player", "Steve", "--color", "#1E88E5", cwd=proj)
+            self.assertEqual(r_b1.returncode, 0, r_b1.stderr)
+            b1_data = json.loads(r_b1.stdout)
+            self.assertFalse(b1_data["cached"])
+            self.assertEqual(b1_data["nickname"], "阿史")
+            badge_path = Path(b1_data["output"])
+            self.assertTrue(badge_path.exists())
+            self.assertTrue(badge_path.is_relative_to(proj / "badges"))
+
+            r_b2 = _run_mcut("badge", "render", "--player", "老史", "--color", "#1E88E5", cwd=proj)
+            self.assertEqual(r_b2.returncode, 0, r_b2.stderr)
+            b2_data = json.loads(r_b2.stdout)
+            self.assertTrue(b2_data["cached"])
+            self.assertEqual(b2_data["output"], b1_data["output"])
+
+            # add-shot validates non-existent file and non-existent badge
+            r_bad = _run_mcut(
+                "timeline", "add-shot", "timeline.json",
+                "--id", "bad_shot", "--file", "renders/missing.mp4",
+                cwd=proj,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+
+            dummy_mp4 = proj / "renders" / "shot_01.mp4"
+            dummy_mp4.write_bytes(b"fake")
+            r_bad_badge = _run_mcut(
+                "timeline", "add-shot", "timeline.json",
+                "--id", "bad_badge", "--file", "renders/shot_01.mp4",
+                "--badge", "badges/not_rendered_yet.png",
+                cwd=proj,
+            )
+            self.assertNotEqual(r_bad_badge.returncode, 0)
+
+            # add-shot attaches badge ONLY when explicitly passed via --badge
+            r_add = _run_mcut(
+                "timeline", "add-shot", "timeline.json",
+                "--id", "shot_01",
+                "--file", "renders/shot_01.mp4",
+                "--view-type", "pov",
+                "--pov-player", "Steve",
+                "--badge", b1_data["rel_output"],
+                "--start-tick", "200",
+                "--end-tick", "240",
+                cwd=proj,
+            )
+            self.assertEqual(r_add.returncode, 0, r_add.stderr)
+            tl_after_add = json.loads((proj / "timeline.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(tl_after_add["shots"]), 1)
+            self.assertEqual(Path(tl_after_add["shots"][0]["badge"]).as_posix(), Path(b1_data["rel_output"]).as_posix())
+            self.assertEqual(tl_after_add["shots"][0]["replay_start_sec"], 10.0)
+
+            # timeline init WITHOUT --force must preserve existing shots (P0-4)
+            r_reinit = _run_mcut(
+                "timeline", "init", "timeline.json", "--fps", "30", cwd=proj
+            )
+            self.assertEqual(r_reinit.returncode, 0, r_reinit.stderr)
+            tl_after_reinit = json.loads((proj / "timeline.json").read_text(encoding="utf-8"))
+            self.assertEqual(tl_after_reinit["fps"], 30)
+            self.assertEqual(len(tl_after_reinit["shots"]), 1)
+
+            # timeline init WITH --force clears shots
+            r_force = _run_mcut(
+                "timeline", "init", "timeline.json", "--force", cwd=proj
+            )
+            self.assertEqual(r_force.returncode, 0, r_force.stderr)
+            tl_forced = json.loads((proj / "timeline.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(tl_forced["shots"]), 0)
+
+            r_sk = _run_mcut("install-skill", ".", cwd=proj)
+            self.assertEqual(r_sk.returncode, 0, r_sk.stderr)
+            self.assertTrue((proj / ".github" / "skills" / "mc-video-editing" / "SKILL.md").exists())
+            self.assertFalse((config.REPO_ROOT / "work").exists())
+
+    def test_ffmpeg_e2e_mixed_cut_xfade_remapped_subtitles_and_norm_cache(self) -> None:
+        ffmpeg_bin, _ = config.load_binary_paths()
+        if not (shutil.which(ffmpeg_bin) or Path(ffmpeg_bin).exists()):
+            self.skipTest("ffmpeg not installed in test environment")
+
+        with tempfile.TemporaryDirectory(prefix="minecut_e2e_") as tmp:
+            proj = Path(tmp) / "ep_e2e"
+            proj.mkdir()
+            self.assertEqual(_run_mcut("init", ".", cwd=proj).returncode, 0)
+
+            # Generate 3 real 1.5s clips (640x360 @ 30fps with stereo sine audio)
+            for idx, freq in enumerate((440, 554, 659), start=1):
+                clip_p = proj / "renders" / f"shot_0{idx}.mp4"
+                cmd = [
+                    ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=1.5",
+                    "-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000:duration=1.5",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ac", "2", "-ar", "48000",
+                    str(clip_p),
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Create a real badge PNG
+            av = badges.generate_fallback_avatar("Steve", size=64)
+            b_img, _ = badges.render_badge(av, nickname="阿史", outline_color="#1E88E5")
+            badge_p = proj / "badges" / "badge_Steve.png"
+            b_img.save(badge_p)
+
+            (proj / "project.json").write_text(
+                json.dumps(
+                    {
+                        "mc_version": "",
+                        "players": [
+                            {
+                                "mc_id": "Steve",
+                                "uuid": "u-steve",
+                                "names": ["阿史"],
+                            }
+                        ],
+                        "notes": "",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # Transcript with 3 utterances: inside shot 1 (10s), cut middle (20s), inside shot 2 (30s)
+            tr_p = proj / "voice" / "transcript.json"
+            tr_p.write_text(
+                json.dumps(
+                    {
+                        "utterances": [
+                            {"id": "u0001", "start": 10.2, "end": 11.2, "speaker": "u-steve", "text": "镜头一台词"},
+                            {"id": "u0002", "start": 20.0, "end": 22.0, "speaker": "u-steve", "text": "被剪掉的废话"},
+                            {"id": "u0003", "start": 30.4, "end": 31.2, "speaker": "u-steve", "text": "镜头二台词"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            r_tl_init = _run_mcut(
+                "timeline", "init", "timeline.json",
+                "--width", "640", "--height", "360", "--fps", "30",
+                "--transcript", "voice/transcript.json",
+                cwd=proj,
+            )
+            self.assertEqual(r_tl_init.returncode, 0, r_tl_init.stderr)
+            # Shot 1: POV + explicit --badge + cut; Shot 2: GOD + fade 0.3s; Shot 3: POV + explicit --badge + cut
+            for shot_args in [
+                ["--id", "shot_01", "--file", "renders/shot_01.mp4", "--view-type", "pov", "--pov-player", "Steve", "--badge", "badges/badge_Steve.png", "--start-tick", "200", "--end-tick", "230", "--transition", "cut"],
+                ["--id", "shot_02", "--file", "renders/shot_02.mp4", "--view-type", "god", "--start-tick", "600", "--end-tick", "630", "--transition", "fade", "--transition-duration", "0.3"],
+                ["--id", "shot_03", "--file", "renders/shot_03.mp4", "--view-type", "pov", "--pov-player", "Steve", "--badge", "badges/badge_Steve.png", "--start-tick", "1000", "--end-tick", "1030", "--transition", "cut"],
+            ]:
+                r = _run_mcut("timeline", "add-shot", "timeline.json", *shot_args, cwd=proj)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+            # Verify compute_timeline_segments for Studio UI (fade 0.3s is between shot_02 -> shot_03)
+            segs = video.compute_timeline_segments(proj / "timeline.json")
+            self.assertEqual(len(segs), 3)
+            self.assertEqual(segs[0]["id"], "shot_01")
+            self.assertAlmostEqual(segs[1]["out_start"], 1.5, places=1)
+            self.assertAlmostEqual(segs[2]["out_start"], 2.7, places=1)
+
+            # Render pass 1: tests mixed cut+xfade timebase fix + remapped ASS burn + norm cache creation
+            out_mp4 = proj / "outputs" / "v1.mp4"
+            r_render1 = _run_mcut("timeline", "render", "timeline.json", "-o", "outputs/v1.mp4", cwd=proj)
+            self.assertEqual(r_render1.returncode, 0, r_render1.stderr)
+            self.assertTrue(out_mp4.exists())
+            render1_meta = json.loads(r_render1.stdout)
+            self.assertEqual(render1_meta["subtitle_mode"], "transcript_remapped")
+            # Cut middle utterance (20s) excluded -> only 2 remapped dialogues
+            self.assertEqual(render1_meta["subtitle_dialogues"], 2)
+            self.assertEqual(render1_meta["norm_cache_hits"], 0)
+            info = video.probe_media(out_mp4)
+            # 1.5 + 1.5 - 0.3 (fade) + 1.5 = ~4.2s
+            self.assertGreater(info["duration_sec"], 3.8)
+            self.assertLess(info["duration_sec"], 4.6)
+
+            # Verify norm cache hit on pass 2
+            norm_files = sorted((proj / "cache" / "norm").glob("*.mp4"))
+            self.assertEqual(len(norm_files), 3)
+            mtimes_before = [p.stat().st_mtime_ns for p in norm_files]
+            r_render2 = _run_mcut("timeline", "render", "timeline.json", "-o", "outputs/v2.mp4", cwd=proj)
+            self.assertEqual(r_render2.returncode, 0, r_render2.stderr)
+            render2_meta = json.loads(r_render2.stdout)
+            self.assertEqual(render2_meta["norm_cache_hits"], 3)
+            mtimes_after = [p.stat().st_mtime_ns for p in norm_files]
+            self.assertEqual(mtimes_before, mtimes_after)
+
+    def test_launcher_inherits_from_patches_and_argfile(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="minecut_mc_") as tmp:
+            mc_root = Path(tmp) / ".minecraft"
+            v_parent = mc_root / "versions" / "1.21.4"
+            v_child = mc_root / "versions" / "1.21.4-fabric"
+            v_parent.mkdir(parents=True)
+            v_child.mkdir(parents=True)
+
+            (v_parent / "1.21.4.json").write_text(
+                json.dumps({
+                    "id": "1.21.4",
+                    "mainClass": "net.minecraft.client.main.Main",
+                    "assetIndex": {"id": "19"},
+                    "javaVersion": {"majorVersion": 21},
+                    "libraries": [{"name": "com.mojang:base:1.0"}],
+                    "arguments": {"jvm": ["-Dbase=1"], "game": ["--version", "${version_name}"]},
+                }),
+                encoding="utf-8",
+            )
+            (v_child / "1.21.4-fabric.json").write_text(
+                json.dumps({
+                    "id": "1.21.4-fabric",
+                    "inheritsFrom": "1.21.4",
+                    "patches": [
+                        {
+                            "id": "fabric",
+                            "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                            "libraries": [{"name": "net.fabricmc:fabric-loader:0.20.1"}],
+                            "arguments": {"jvm": ["-DFabricMcEmu=1"]},
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            resolved, _jar = launcher.load_resolved_version_meta(v_child, mc_root, {})
+            self.assertEqual(resolved["mainClass"], "net.fabricmc.loader.impl.launch.knot.KnotClient")
+            self.assertEqual(resolved["assetIndex"]["id"], "19")
+            self.assertEqual(resolved["javaVersion"]["majorVersion"], 21)
+            lib_names = [lib["name"] for lib in resolved["libraries"]]
+            self.assertIn("com.mojang:base:1.0", lib_names)
+            self.assertIn("net.fabricmc:fabric-loader:0.20.1", lib_names)
+
+            arg_txt = launcher.format_java_argfile(["-Xmx4G", r"-Ddir=C:\My Games\MC", "net.fabricmc.Main"])
+            self.assertIn("-Xmx4G", arg_txt)
+            self.assertIn(r'"-Ddir=C:\\My Games\\MC"', arg_txt)
+
+    def test_vocab_hotwords_skips_raw_uuid_and_writes_chronological_script(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="minecut_vocab_") as tmp:
+            root = Path(tmp)
+            proj_path = root / "project.json"
+            raw_uid = "11111111-2222-3333-4444-555555555555"
+            proj_path.write_text(
+                json.dumps(
+                    {
+                        "players": [
+                            {
+                                "mc_id": "madderscientist",
+                                "uuid": raw_uid,
+                                "names": ["老科", "科科", "科学"],
+                            },
+                            {
+                                "mc_id": "22222222-3333-4444-5555-666666666666",
+                                "uuid": "22222222-3333-4444-5555-666666666666",
+                                "names": ["22222222"],
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            manifest = {
+                "tracks": [
+                    {"uuid": raw_uid, "mc_id": "madderscientist", "nickname": "老科"},
+                    {"uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "mc_id": "Steve", "nickname": ""},
+                    {"uuid": "99999999-8888-7777-6666-555555555555", "mc_id": "99999999", "nickname": "99999999"},
+                ]
+            }
+
+            vocab = voice.build_vocab_context(proj_path, manifest=manifest)
+            self.assertIn("老科", vocab["priority_words"])
+            self.assertIn("madderscientist", vocab["priority_words"])
+            self.assertIn("科科", vocab["priority_words"])
+            self.assertIn("Steve", vocab["priority_words"])
+            # Raw UUIDs and 8-char hex placeholders must NOT pollute Whisper hotwords
+            self.assertNotIn(raw_uid, vocab["priority_words"])
+            self.assertNotIn("22222222", vocab["priority_words"])
+            self.assertNotIn("99999999", vocab["priority_words"])
+            self.assertNotIn(raw_uid, vocab["hotwords_text"])
+            self.assertNotIn("22222222", vocab["hotwords_text"])
+            self.assertNotIn("99999999", vocab["hotwords_text"])
+            self.assertIn("老科", vocab["hotwords_text"])
+            self.assertIn("老科", vocab["prompt_text"])
+
+            # Verify faster-whisper receives BOTH hotwords and initial_prompt
+            captured_kwargs: dict[str, object] = {}
+
+            class _FakeSegment:
+                def __init__(self, start: float, end: float, text: str) -> None:
+                    self.start = start
+                    self.end = end
+                    self.text = text
+
+            class _FakeModel:
+                def transcribe(
+                    self,
+                    audio_path: str,
+                    language: str | None = None,
+                    vad_filter: bool = False,
+                    beam_size: int = 5,
+                    initial_prompt: str | None = None,
+                    hotwords: str | None = None,
+                    condition_on_previous_text: bool = True,
+                ):
+                    captured_kwargs.update(
+                        {
+                            "audio_path": audio_path,
+                            "language": language,
+                            "initial_prompt": initial_prompt,
+                            "hotwords": hotwords,
+                        }
+                    )
+                    return ([_FakeSegment(0.1, 1.2, "老科救我")], None)
+
+            with mock.patch.object(voice._ASRRunner, "_init_backend", return_value=None):
+                runner = voice._ASRRunner(
+                    backend="faster-whisper",
+                    model="small",
+                    model_dir="",
+                    sherpa_type="auto",
+                    language="zh",
+                    device="cpu",
+                    compute_type="int8",
+                    vocab=vocab,
+                )
+            runner._engine = _FakeModel()
+            segs = runner.transcribe_clip(root / "clip.wav", 10.0, 12.0)
+            self.assertEqual(len(segs), 1)
+            self.assertEqual(segs[0]["text"], "老科救我")
+            self.assertEqual(captured_kwargs["hotwords"], vocab["hotwords_text"])
+            self.assertEqual(captured_kwargs["initial_prompt"], vocab["prompt_text"])
+
+            # Verify chronological script.md output
+            script_md = root / "script.md"
+            voice.write_chronological_script(
+                [
+                    {"start": 12.5, "end": 14.0, "nickname": "阿史", "text": "第二句"},
+                    {"start": 3.0, "end": 4.2, "nickname": "老科", "text": "第一句"},
+                ],
+                script_md,
+                replay="demo.zip",
+            )
+            md_txt = script_md.read_text(encoding="utf-8")
+            self.assertLess(md_txt.index("第一句"), md_txt.index("第二句"))
+            self.assertIn("**老科**", md_txt)
+            self.assertIn("**阿史**", md_txt)
+
+    def test_explicit_badge_render_and_per_sentence_subtitles_e2e(self) -> None:
+        ffmpeg_bin, _ = config.load_binary_paths()
+        if not (shutil.which(ffmpeg_bin) or Path(ffmpeg_bin).exists()):
+            self.skipTest("ffmpeg not installed in test environment")
+
+        with tempfile.TemporaryDirectory(prefix="minecut_perline_") as tmp:
+            proj = Path(tmp) / "ep_perline"
+            proj.mkdir()
+            self.assertEqual(_run_mcut("init", ".", cwd=proj).returncode, 0)
+
+            # Create one pre-exported full POV video (6s) for Steve
+            pov_clip = proj / "renders" / "pov_Steve.mp4"
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=6.0",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6.0",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ac", "2", "-ar", "48000",
+                    str(pov_clip),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            (proj / "project.json").write_text(
+                json.dumps(
+                    {
+                        "mc_version": "",
+                        "players": [
+                            {
+                                "mc_id": "Steve",
+                                "uuid": "u-steve",
+                                "names": ["阿史"],
+                                "pov_video": "renders/pov_Steve.mp4",
+                            }
+                        ],
+                        "notes": "",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (proj / "voice" / "transcript.json").write_text(
+                json.dumps(
+                    {
+                        "utterances": [
+                            {"id": "u0001", "start": 0.3, "end": 0.8, "speaker": "u-steve", "text": "第一句红队喊话"},
+                            {"id": "u0002", "start": 0.9, "end": 1.4, "speaker": "u-steve", "text": "同一镜第二句强调黄色"},
+                            {"id": "u0003", "start": 4.2, "end": 5.0, "speaker": "u-steve", "text": "第二轮换到蓝队"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # Step 1: Agent renders badges on demand with explicit color params (once per player x color)
+            rb_red = _run_mcut("badge", "render", "--player", "Steve", "--color", "#E53935", cwd=proj)
+            self.assertEqual(rb_red.returncode, 0, rb_red.stderr)
+            red_badge_rel = json.loads(rb_red.stdout)["rel_output"]
+            rb_blue = _run_mcut("badge", "render", "--player", "Steve", "--color", "#1E88E5", cwd=proj)
+            self.assertEqual(rb_blue.returncode, 0, rb_blue.stderr)
+            blue_badge_rel = json.loads(rb_blue.stdout)["rel_output"]
+            self.assertTrue((proj / "badges" / "badge_Steve_E53935.png").exists())
+            self.assertTrue((proj / "badges" / "badge_Steve_1E88E5.png").exists())
+
+            self.assertEqual(
+                _run_mcut(
+                    "timeline", "init", "timeline.json",
+                    "--width", "640", "--height", "360", "--fps", "30",
+                    "--transcript", "voice/transcript.json",
+                    cwd=proj,
+                ).returncode,
+                0,
+            )
+
+            # Step 2: Assemble POV shots with explicit --badge (auto-resolving renders/pov_Steve.mp4)
+            r1 = _run_mcut(
+                "timeline", "add-shot", "timeline.json",
+                "--id", "r1", "--view-type", "pov", "--pov-player", "Steve",
+                "--in-sec", "0.2", "--out-sec", "1.6",
+                "--badge", red_badge_rel,
+                cwd=proj,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            r2 = _run_mcut(
+                "timeline", "add-shot", "timeline.json",
+                "--id", "r2", "--view-type", "pov", "--pov-player", "Steve",
+                "--in-sec", "4.0", "--out-sec", "5.4",
+                "--badge", blue_badge_rel,
+                cwd=proj,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+
+            # Step 3: Extract timeline-remapped per-sentence subtitles.json
+            r_ext = _run_mcut(
+                "timeline", "extract-subtitles", "timeline.json",
+                "-o", "subtitles.json", "--bind",
+                cwd=proj,
+            )
+            self.assertEqual(r_ext.returncode, 0, r_ext.stderr)
+            sub_path = proj / "subtitles.json"
+            sub_doc = json.loads(sub_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(sub_doc["subtitles"]), 3)
+            # Initially no colors are pre-populated from config
+            self.assertTrue(all(item["color"] == "" for item in sub_doc["subtitles"]))
+
+            # Agent assigns a distinct color per sentence (even within the same shot & speaker) and edits text
+            sub_doc["subtitles"][0]["color"] = "#E53935"
+            sub_doc["subtitles"][1]["color"] = "#FFD600"
+            sub_doc["subtitles"][1]["text"] = "同一镜第二句校对后黄色"
+            sub_doc["subtitles"][2]["color"] = "#1E88E5"
+            sub_path.write_text(json.dumps(sub_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # Re-extracting preserves previously filled per-line colors and edited text
+            r_ext2 = _run_mcut(
+                "timeline", "extract-subtitles", "timeline.json",
+                "-o", "subtitles.json",
+                cwd=proj,
+            )
+            self.assertEqual(r_ext2.returncode, 0, r_ext2.stderr)
+            sub_doc2 = json.loads(sub_path.read_text(encoding="utf-8"))
+            self.assertEqual(sub_doc2["subtitles"][0]["color"], "#E53935")
+            self.assertEqual(sub_doc2["subtitles"][1]["color"], "#FFD600")
+            self.assertEqual(sub_doc2["subtitles"][1]["text"], "同一镜第二句校对后黄色")
+            self.assertEqual(sub_doc2["subtitles"][2]["color"], "#1E88E5")
+
+            # Step 4: Render final video using per-line subtitles.json
+            r_ren = _run_mcut(
+                "timeline", "render", "timeline.json",
+                "--subtitles", "subtitles.json",
+                "-o", "outputs/dyn.mp4",
+                cwd=proj,
+            )
+            self.assertEqual(r_ren.returncode, 0, r_ren.stderr)
+            ren_meta = json.loads(r_ren.stdout)
+            self.assertEqual(ren_meta["subtitle_mode"], "per_line_json")
+            self.assertEqual(ren_meta["subtitle_dialogues"], 3)
+            self.assertEqual(ren_meta["subtitle_missing_color_count"], 0)
+            self.assertTrue((proj / "outputs" / "dyn.mp4").exists())
+
+            ass_out = proj / "cache" / "check_perline.ass"
+            voice.generate_ass_core(sub_path, ass_out, project_path=proj / "project.json")
+            ass_txt = ass_out.read_text(encoding="utf-8-sig")
+            self.assertIn("&H003539E5", ass_txt)  # #E53935 -> BGR 3539E5
+            self.assertIn("&H0000D6FF", ass_txt)  # #FFD600 -> BGR 00D6FF
+            self.assertIn("&H00E5881E", ass_txt)  # #1E88E5 -> BGR E5881E
+            self.assertIn("同一镜第二句校对后黄色", ass_txt)
+
+    def test_prepare_pov_export_enables_authentic_hud_and_never_tamper_time(self) -> None:
+        # 1. Verify authentic POV visuals patch resets hide flags & disables overrides without setting time
+        current_visuals = {
+            "hideGui": True,
+            "hideHud": True,
+            "hideHotbar": True,
+            "hideHand": True,
+            "hideScoreboard": True,
+            "hideSpectatorGui": True,
+            "renderEntities": False,
+            "renderPlayers": False,
+            "overrideTimeOfDay": True,
+            "overrideWeather": True,
+            "overrideFov": True,
+            "timeOfDay": 6000,
+        }
+        patch = prepare.build_authentic_pov_visuals_patch(current_visuals)
+        self.assertIs(patch.get("hideGui"), False)
+        self.assertIs(patch.get("hideHud"), False)
+        self.assertIs(patch.get("hideHotbar"), False)
+        self.assertIs(patch.get("hideHand"), False)
+        self.assertIs(patch.get("hideScoreboard"), False)
+        self.assertNotIn("hideSpectatorGui", patch)
+        self.assertIs(patch.get("renderEntities"), True)
+        self.assertIs(patch.get("renderPlayers"), True)
+        self.assertIs(patch.get("overrideTimeOfDay"), False)
+        self.assertIs(patch.get("overrideWeather"), False)
+        self.assertIs(patch.get("overrideFov"), False)
+        self.assertNotIn("timeOfDay", patch)
+
+        # 2. Mock Flashback Director bridge + voice pipeline to verify full prepare flow & resume-skip
+        with tempfile.TemporaryDirectory(prefix="minecut_prep_") as tmp:
+            proj = Path(tmp) / "ep_prep"
+            proj.mkdir()
+            self.assertEqual(_run_mcut("init", ".", cwd=proj).returncode, 0)
+            fake_replay = proj / "replays" / "Steve_match.zip"
+            fake_replay.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            (proj / "project.json").write_text(
+                json.dumps(
+                    {
+                        "mc_version": "1.21.4",
+                        "players": [
+                            {"mc_id": "Steve", "uuid": "u-steve", "names": ["阿史"], "replay_zip": "replays/Steve_match.zip"},
+                            {"mc_id": "Alex", "uuid": "u-alex", "names": ["阿莱"], "replay_zip": ""},
+                        ],
+                        "notes": "",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            fake_bridge = proj / "bridge.json"
+            fake_bridge.write_text(json.dumps({"port": 12345, "token": "t"}), encoding="utf-8")
+
+            tool_calls: list[tuple[str, dict]] = []
+
+            def _fake_bridge_call(bridge_path, tool: str, args=None, timeout: float = 30.0):
+                args = dict(args or {})
+                tool_calls.append((tool, args))
+                if tool in ("status", "get_status"):
+                    return {"state": "replay", "replay_open": True, "replay_name": "match.zip", "total_ticks": 600, "export": {"active": False}}
+                if tool == "get_visuals":
+                    return {"visuals": {"hideHud": True, "overrideTimeOfDay": True}}
+                if tool == "get_entities":
+                    return {"entities": [{"uuid": "u-steve", "name": "Steve"}, {"uuid": "u-alex", "name": "Alex"}]}
+                if tool == "export_video":
+                    out_p = Path(args["output"])
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    out_p.write_bytes(b"\x00" * 2048)
+                    return {"ok": True}
+                return {"ok": True}
+
+            def _fake_voice_extract(replay_path, output_dir, **kwargs):
+                output_dir.mkdir(parents=True, exist_ok=True)
+                mf = output_dir / "voice_manifest.json"
+                data = {"replay": "match.zip", "tracks": []}
+                mf.write_text(json.dumps(data), encoding="utf-8")
+                return data, mf
+
+            def _fake_transcribe(manifest_path, output_path, **kwargs):
+                output_path.write_text(json.dumps({"utterances": []}), encoding="utf-8")
+                script_md = output_path.parent / "script.md"
+                script_md.write_text("# 剧本\n", encoding="utf-8")
+                return {"transcript_path": str(output_path), "script_path": str(script_md), "utterances": 0}
+
+            with (
+                mock.patch.object(
+                    prepare,
+                    "resolve_effective_mc_config",
+                    return_value=({"gameDir": str(proj)}, {"source": "project.config.json", "game_dir": str(proj), "mc_version": "1.21.4"}),
+                ),
+                mock.patch.object(
+                    prepare.launcher,
+                    "get_mc_status",
+                    return_value={
+                        "running": True,
+                        "instance_mismatch": False,
+                        "managed_game_dir": str(proj),
+                        "director_status": {"replay_open": True, "replay_name": "Steve_match.zip", "total_ticks": 600},
+                    },
+                ),
+                mock.patch.object(prepare.launcher, "call_director_tool", side_effect=_fake_bridge_call),
+                mock.patch.object(prepare.launcher, "bridge_file_path", return_value=fake_bridge),
+                mock.patch.object(
+                    prepare.launcher,
+                    "query_bridge",
+                    return_value={"ok": True, "status": {"replay_open": True, "replay_name": "Steve_match.zip", "total_ticks": 600}},
+                ),
+                mock.patch.object(prepare.voice, "run_extract_core", side_effect=_fake_voice_extract),
+                mock.patch.object(prepare.voice, "run_transcribe_core", side_effect=_fake_transcribe),
+            ):
+                res1 = prepare.run_prepare_project(proj, auto_start_mc=False, force=False)
+                self.assertEqual(len(res1["pov_exports"]), 2)
+                by_id_exp = {item["mc_id"]: item for item in res1["pov_exports"]}
+                self.assertFalse(by_id_exp["Steve"]["skipped"])
+                # Co-player without own replay_zip must be skipped cleanly instead of exporting someone else's zip
+                self.assertTrue(by_id_exp["Alex"]["skipped"])
+                self.assertIn("无独立录制包", by_id_exp["Alex"].get("reason", ""))
+                # Verify export_video explicitly requested no_gui=False (authentic HUD visible)
+                export_calls = [a for t, a in tool_calls if t == "export_video"]
+                self.assertEqual(len(export_calls), 1)
+                self.assertIs(export_calls[0].get("no_gui"), False)
+                # Verify pov_video path persisted back to project.json
+                saved_proj = json.loads((proj / "project.json").read_text(encoding="utf-8"))
+                self.assertEqual(Path(saved_proj["players"][0]["pov_video"]).as_posix(), "renders/pov_Steve.mp4")
+                self.assertEqual(saved_proj["players"][1]["pov_video"], "")
+
+                # Re-running without force skips existing POV export too
+                res2 = prepare.run_prepare_project(proj, auto_start_mc=False, force=False)
+                self.assertTrue(all(item.get("skipped") is True for item in res2["pov_exports"]))
+
+    def test_auto_mc_version_matching_metadata_only_and_null_config_inheritance(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="minecut_vermatch_") as tmp:
+            root = Path(tmp)
+            mc_root = root / ".minecraft"
+            v_vanilla = mc_root / "versions" / "1.21.4"
+            v_fabric = mc_root / "versions" / "1.21.4-Fabric"
+            v_old = mc_root / "versions" / "地下酒吧"
+            v_jar = mc_root / "versions" / "神秘整合包"
+            v_snap = mc_root / "versions" / "26.1-snapshot-1"
+            v_fake = mc_root / "versions" / "1.21.4-FakeNameOnly"
+            for vd in (v_vanilla, v_fabric, v_old, v_jar, v_snap, v_fake):
+                (vd / "mods").mkdir(parents=True)
+
+            # Pure official Mojang release JSON
+            (v_vanilla / "1.21.4.json").write_text(
+                json.dumps({
+                    "id": "1.21.4",
+                    "type": "release",
+                    "downloads": {"client": {"url": "https://example.invalid/client.jar"}},
+                }),
+                encoding="utf-8",
+            )
+            # Modloader JSON inheriting from vanilla
+            (v_fabric / "1.21.4-Fabric.json").write_text(
+                json.dumps({"id": "MyFabricPack", "inheritsFrom": "1.21.4"}),
+                encoding="utf-8",
+            )
+            (v_fabric / "mods" / "flashback-0.31.jar.disabled").write_bytes(b"jar")
+            # HMCL custom-named pack using patches[id=='game'].version
+            (v_old / "地下酒吧.json").write_text(
+                json.dumps({"id": "地下酒吧", "patches": [{"id": "game", "version": "1.20.4"}]}),
+                encoding="utf-8",
+            )
+            (v_old / "mods" / "flashback-0.25.jar").write_bytes(b"jar")
+            # Custom-named pack with client JAR built-in version.json (no patches / no inheritsFrom)
+            (v_jar / "神秘整合包.json").write_text(json.dumps({"id": "神秘整合包"}), encoding="utf-8")
+            with zipfile.ZipFile(v_jar / "神秘整合包.jar", "w") as zf:
+                zf.writestr("version.json", json.dumps({"id": "1.20.1", "name": "1.20.1"}))
+            # Official Mojang snapshot must keep full id without regex truncation
+            (v_snap / "26.1-snapshot-1.json").write_text(
+                json.dumps({
+                    "id": "26.1-snapshot-1",
+                    "type": "snapshot",
+                    "downloads": {"client": {"url": "https://example.invalid/snap.jar"}},
+                }),
+                encoding="utf-8",
+            )
+            # Instance with version-like folder/id name ONLY and NO metadata must NOT guess from name
+            (v_fake / "1.21.4-FakeNameOnly.json").write_text(
+                json.dumps({"id": "1.21.4-FakeNameOnly"}),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(config.extract_instance_mc_version(v_vanilla), "1.21.4")
+            self.assertEqual(config.extract_instance_mc_version(v_fabric), "1.21.4")
+            self.assertEqual(config.extract_instance_mc_version(v_old), "1.20.4")
+            self.assertEqual(config.extract_instance_mc_version(v_jar), "1.20.1")
+            self.assertEqual(config.extract_instance_mc_version(v_snap), "26.1-snapshot-1")
+            self.assertEqual(config.extract_instance_mc_version(v_fake), "")
+
+            # Must prioritize instance matching version AND having flashback* mod (even when disabled)
+            fake_instances = [
+                {"name": "1.21.4", "mc_version": "1.21.4", "gameDir": str(v_vanilla), "minecraftDir": str(mc_root), "has_flashback_mod": False},
+                {"name": "1.21.4-Fabric", "mc_version": "1.21.4", "gameDir": str(v_fabric), "minecraftDir": str(mc_root), "has_flashback_mod": True},
+                {"name": "地下酒吧", "mc_version": "1.20.4", "gameDir": str(v_old), "minecraftDir": str(mc_root), "has_flashback_mod": True},
+            ]
+            with (
+                mock.patch.object(config, "discover_mc_instances", return_value=fake_instances),
+                mock.patch.object(config, "resolve_global_config_path", return_value=root / "global_cfg.json"),
+            ):
+                m1 = config.match_mc_instance_for_version("1.21.4")
+                self.assertEqual(m1["matched"]["gameDir"], str(v_fabric))
+
+                proj = root / "proj"
+                proj.mkdir()
+                g_cfg_path = root / "global_cfg.json"
+                g_cfg_path.write_text(
+                    json.dumps({"gameDir": str(v_old), "maxMemory": "4G", "asr": {"backend": "faster-whisper", "model": "small"}}),
+                    encoding="utf-8",
+                )
+
+                # Step A: Empty init creates a full-key null skeleton (gameDir is null, NOT polluted by v_old)
+                c_empty = config.ensure_project_config(proj, detected_mc_version="")
+                self.assertTrue(c_empty["created"])
+                raw_empty = json.loads((proj / "config.json").read_text(encoding="utf-8"))
+                self.assertIsNone(raw_empty["gameDir"])
+                self.assertIsNone(raw_empty["maxMemory"])
+                self.assertIsNone(raw_empty["asr"]["model"])
+                # Effective config inherits global template values transparently
+                self.assertEqual(c_empty["effective_config"]["maxMemory"], "4G")
+                self.assertEqual(c_empty["effective_config"]["asr"]["model"], "small")
+
+                # Changing global template propagates automatically while project key stays null
+                g_cfg_path.write_text(
+                    json.dumps({"gameDir": str(v_old), "maxMemory": "6G", "asr": {"backend": "faster-whisper", "model": "large-v3"}}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(config.load_asr_config(project_dir=proj)["model"], "large-v3")
+
+                # Step B: Second init after adding 1.21.4 replays auto-fills matched gameDir
+                c_res = config.ensure_project_config(proj, detected_mc_version="1.21.4", previous_mc_version="")
+                self.assertEqual(c_res["config"]["gameDir"], str(v_fabric))
+                self.assertIsNone(c_res["config"]["asr"]["model"])
+                self.assertEqual(c_res["effective_config"]["asr"]["model"], "large-v3")
+
+                # Editing project config.json to a non-null override stays isolated from global template
+                p_cfg = json.loads((proj / "config.json").read_text(encoding="utf-8"))
+                p_cfg["gameDir"] = str(v_vanilla)
+                p_cfg["asr"]["model"] = "medium"
+                (proj / "config.json").write_text(json.dumps(p_cfg), encoding="utf-8")
+                self.assertEqual(config.load_asr_config(project_dir=proj)["model"], "medium")
+                self.assertEqual(json.loads(g_cfg_path.read_text(encoding="utf-8"))["asr"]["model"], "large-v3")
+
+                # Cross-version re-init keeps explicit override and appends mismatch warning
+                c_warn = config.ensure_project_config(proj, detected_mc_version="1.20.4", previous_mc_version="1.21.4")
+                self.assertEqual(c_warn["config"]["gameDir"], str(v_vanilla))
+                self.assertTrue(any("1.20.4" in w and "不一致" in w for w in c_warn["warnings"]))
+
+                # Tier 1: project-local config.json -> gameDir wins over auto-match & global template
+                (proj / "project.json").write_text(
+                    json.dumps({"mc_version": "1.21.4", "players": []}),
+                    encoding="utf-8",
+                )
+                eff1, meta1 = config.resolve_effective_mc_config(None, proj, required=True)
+                self.assertEqual(eff1["gameDir"], str(v_vanilla.resolve()))
+                self.assertEqual(meta1["source"], "project.config.json")
+
+                # Tier 2: null project config.json gameDir auto-matches by project mc_version
+                p_cfg["gameDir"] = None
+                (proj / "config.json").write_text(json.dumps(p_cfg), encoding="utf-8")
+                eff2, meta2 = config.resolve_effective_mc_config(None, proj, required=True)
+                self.assertEqual(eff2["gameDir"], str(v_fabric))
+                self.assertEqual(meta2["source"], "auto_matched_version")
+
+                mc_st = launcher.get_mc_status(None, proj)
+                self.assertEqual(mc_st["effective_game_dir"], str(v_fabric))
+                self.assertEqual(mc_st["game_dir_source"], "auto_matched_version")
+                self.assertEqual(mc_st["mc_version"], "1.21.4")
+
+                # Tier 3: no project mc_version & null project gameDir -> falls back to global template gameDir
+                (proj / "project.json").write_text(
+                    json.dumps({"mc_version": "", "players": []}),
+                    encoding="utf-8",
+                )
+                eff3, meta3 = config.resolve_effective_mc_config(None, proj, required=True)
+                self.assertEqual(eff3["gameDir"], str(v_old.resolve()))
+                self.assertEqual(meta3["source"], "global_template")
+
+                # Known project mc_version with NO matching local instance must fail cleanly (gameDir stays null)
+                c_miss = config.ensure_project_config(proj, detected_mc_version="1.19.2", force_reset=True)
+                self.assertIsNone(c_miss["config"]["gameDir"])
+                (proj / "project.json").write_text(
+                    json.dumps({"mc_version": "1.19.2", "players": []}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(config.MineCutError):
+                    config.resolve_effective_mc_config(None, proj, required=True)
+
+    def test_fastapi_studio_security_and_stale_seq_immunity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="minecut_studio_api_") as tmp:
+            proj = Path(tmp)
+            (proj / "cache" / "avatars").mkdir(parents=True)
+            av = proj / "cache" / "avatars" / "ok.png"
+            badges.generate_fallback_avatar("Steve", size=32).save(av)
+
+            port = _free_port()
+            token = "test-secret-token"
+            state = studio.StudioState(control_token=token)
+            server_ref: dict[str, object] = {}
+            app = studio.create_app(state, port=port, server_ref=server_ref)
+            srv = uvicorn.Server(
+                uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", access_log=False)
+            )
+            server_ref["server"] = srv
+            t = threading.Thread(target=srv.run, daemon=True)
+            t.start()
+
+            base = f"http://127.0.0.1:{port}"
+            try:
+                for _ in range(40):
+                    try:
+                        if requests.get(f"{base}/api/health", timeout=0.5).status_code == 200:
+                            break
+                    except requests.RequestException:
+                        time.sleep(0.1)
+
+                # 1. Control routes reject missing/wrong token
+                r_unauth = requests.post(f"{base}/api/control/push", json={"mode": "review"}, timeout=5)
+                self.assertEqual(r_unauth.status_code, 403)
+
+                # 2. Push rev 1 (review) with valid token
+                headers = {"X-MineCut-Token": token}
+                r_p1 = requests.post(
+                    f"{base}/api/control/push",
+                    headers=headers,
+                    json={
+                        "mode": "review",
+                        "project_dir": str(proj),
+                        "output_path": str(proj / "review_feedback.json"),
+                        "data": {"title": "v1", "shots": []},
+                    },
+                    timeout=5,
+                )
+                self.assertEqual(r_p1.status_code, 200)
+                rev1 = r_p1.json()["revision"]
+
+                # 3. Foreign Origin on browser POST is rejected
+                r_csrf = requests.post(
+                    f"{base}/api/submit",
+                    headers={"Origin": "https://evil.example"},
+                    json={"decision": "revise", "annotations": []},
+                    timeout=5,
+                )
+                self.assertEqual(r_csrf.status_code, 403)
+
+                # 4. Avatar file traversal outside allowed dir is blocked
+                r_trav = requests.get(f"{base}/api/avatar-file", params={"path": str(proj / "project.json")}, timeout=5)
+                self.assertEqual(r_trav.status_code, 403)
+                r_ok_av = requests.get(f"{base}/api/avatar-file", params={"path": str(av)}, timeout=5)
+                self.assertEqual(r_ok_av.status_code, 200)
+
+                # 5. Submit rev 1 cleanly
+                r_sub1 = requests.post(
+                    f"{base}/api/submit",
+                    headers={"Origin": base},
+                    json={"decision": "revise", "overall_note": "rev1", "annotations": []},
+                    timeout=5,
+                )
+                self.assertEqual(r_sub1.status_code, 200)
+                self.assertTrue((proj / "review_feedback.json").exists())
+
+                # 6. P0-5 stale-seq immunity: push rev 2 WITHOUT consuming rev 1 first -> wait(rev2) MUST timeout!
+                r_p2 = requests.post(
+                    f"{base}/api/control/push",
+                    headers=headers,
+                    json={
+                        "mode": "review",
+                        "project_dir": str(proj),
+                        "output_path": str(proj / "review_feedback.json"),
+                        "data": {"title": "v2", "shots": []},
+                    },
+                    timeout=5,
+                )
+                rev2 = r_p2.json()["revision"]
+                self.assertGreater(rev2, rev1)
+
+                r_timeout = requests.get(
+                    f"{base}/api/control/wait",
+                    headers=headers,
+                    params={"timeout": 0.2, "expected_revision": rev2},
+                    timeout=5,
+                )
+                self.assertEqual(r_timeout.json()["status"], "timeout")
+
+                # 7. Submit rev 2 -> wait(rev2) immediately returns rev 2 payload!
+                r_sub2 = requests.post(
+                    f"{base}/api/submit",
+                    headers={"Origin": base},
+                    json={
+                        "decision": "revise",
+                        "overall_note": "tighter pacing",
+                        "annotations": [
+                            {
+                                "id": "a1",
+                                "start_sec": 1.0,
+                                "end_sec": 2.0,
+                                "shot_id": "shot_01",
+                                "category": "节奏/剪辑",
+                                "comment": "剪短一点",
+                            }
+                        ],
+                    },
+                    timeout=5,
+                )
+                self.assertEqual(r_sub2.status_code, 200)
+                r_got2 = requests.get(
+                    f"{base}/api/control/wait",
+                    headers=headers,
+                    params={"timeout": 1.0, "expected_revision": rev2},
+                    timeout=5,
+                )
+                body2 = r_got2.json()
+                self.assertEqual(body2["status"], "submitted")
+                self.assertEqual(body2["revision"], rev2)
+                self.assertEqual(body2["payload"]["annotations"][0]["shot_id"], "shot_01")
+            finally:
+                srv.should_exit = True
+                t.join(timeout=5)
+
+    def test_badge_render_fallback_and_color(self) -> None:
+        av_img = badges.generate_fallback_avatar("OfflineTestUser_99999", size=64)
+        self.assertEqual(av_img.size, (64, 64))
+        dom = badges.extract_dominant_color(av_img)
+        self.assertTrue(dom.startswith("#") and len(dom) == 7)
+
+        img, color = badges.render_badge(av_img, nickname="小测", outline_color="#10B981")
+        self.assertEqual(color, "#10B981")
+        self.assertGreater(img.width, 64)
+        self.assertEqual(img.mode, "RGBA")
+
+        img_auto, auto_color = badges.render_badge(av_img, nickname="自动色", outline_color="")
+        self.assertEqual(auto_color, dom)
+        self.assertEqual(img_auto.mode, "RGBA")
+
+    def test_review_regressions_owner_merge_visuals_asr_paths_and_studio_tab(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="minecut_reg_") as tmp:
+            root = Path(tmp)
+            proj = root / "nested" / "ep_reg"
+            other_cwd = root / "elsewhere"
+            other_cwd.mkdir()
+
+            # 1. mcut init recursively creates nonexistent nested target dir;
+            #    owner_unresolved fix survives re-init without zombie duplicate; duplicate owner warns
+            z_date = root / "2026-04-08_19-30-00.zip"
+            uid_alice = _make_synthetic_replay_zip(z_date, mc_id="Alice", include_arcade_meta=False)
+            r1 = _run_mcut("init", str(proj), "-i", str(z_date), cwd=other_cwd)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertTrue((proj / "project.json").is_file())
+            r_stat = _run_mcut("status", str(proj), cwd=other_cwd)
+            self.assertEqual(r_stat.returncode, 0, r_stat.stderr)
+            self.assertTrue(json.loads(r_stat.stdout)["initialized"])
+            pdoc = json.loads((proj / "project.json").read_text(encoding="utf-8"))
+            unknown_entry = next(p for p in pdoc["players"] if p["replay_zip"].endswith("2026-04-08_19-30-00.zip"))
+            self.assertTrue(unknown_entry["mc_id"].startswith("unknown_"))
+            # User fixes mc_id & names in project.json and removes duplicate co-player row if needed
+            unknown_entry["mc_id"] = "AliceFixed"
+            unknown_entry["names"] = ["小丽", "阿丽"]
+            (proj / "project.json").write_text(json.dumps(pdoc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            r2 = _run_mcut("init", str(proj), cwd=other_cwd)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            pdoc2 = json.loads((proj / "project.json").read_text(encoding="utf-8"))
+            self.assertFalse(any(p["mc_id"].startswith("unknown_") for p in pdoc2["players"]))
+            fixed = next(p for p in pdoc2["players"] if p["mc_id"] == "AliceFixed")
+            self.assertEqual(fixed["names"], ["小丽", "阿丽"])
+
+            # Adding two zips for the same owner emits duplicate_owner_warnings
+            z_bob1 = root / "Bob_part1.zip"
+            z_bob2 = root / "Bob_part2.zip"
+            uid_bob = _make_synthetic_replay_zip(z_bob1, mc_id="Bob")
+            _make_synthetic_replay_zip(z_bob2, mc_id="Bob", uid=uid_bob)
+            r3 = _run_mcut("init", str(proj), "-i", str(z_bob1), str(z_bob2), cwd=other_cwd)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            init3 = json.loads(r3.stdout)
+            self.assertTrue(any("Bob" in w for w in init3.get("warnings", [])))
+
+            # 2. Cross-project MC instance mismatch detection & prepare guard
+            inst_a = root / "mc_a"
+            inst_b = root / "mc_b"
+            inst_a.mkdir()
+            inst_b.mkdir()
+            fake_state = root / "mc_session.json"
+            fake_state.write_text(json.dumps({"pid": 99999, "gameDir": str(inst_a)}), encoding="utf-8")
+            with (
+                mock.patch.object(
+                    launcher,
+                    "resolve_effective_mc_config",
+                    return_value=({"gameDir": str(inst_b)}, {"source": "project.config.json", "game_dir": str(inst_b), "mc_version": "1.21.4"}),
+                ),
+                mock.patch.object(launcher, "active_mc_session_path", return_value=fake_state),
+                mock.patch.object(launcher, "is_pid_running", return_value=True),
+                mock.patch.object(launcher, "query_bridge", return_value={"ok": False, "reason": "no_bridge"}),
+            ):
+                st = launcher.get_mc_status(None, proj)
+                self.assertTrue(st["instance_mismatch"])
+                self.assertEqual(st["managed_game_dir"], str(inst_a))
+
+            with (
+                mock.patch.object(
+                    prepare,
+                    "resolve_effective_mc_config",
+                    return_value=({"gameDir": str(inst_b)}, {"source": "project.config.json", "game_dir": str(inst_b), "mc_version": "1.21.4"}),
+                ),
+                mock.patch.object(
+                    prepare.launcher,
+                    "get_mc_status",
+                    return_value={
+                        "running": True,
+                        "instance_mismatch": True,
+                        "managed_game_dir": str(inst_a),
+                        "director_status": {"replay_open": False},
+                    },
+                ),
+            ):
+                with self.assertRaises(config.MineCutError) as ctx_mm:
+                    prepare.run_prepare_project(proj, auto_start_mc=False, skip_asr=True)
+                self.assertIn("不一致", str(ctx_mm.exception))
+
+            # 3. Nested get_visuals payload unpacking
+            nested_patch = prepare.build_authentic_pov_visuals_patch(
+                {"visuals": {"hideHud": True, "overrideTimeOfDay": True, "renderPlayers": False}}
+            )
+            self.assertIs(nested_patch.get("hideHud"), False)
+            self.assertIs(nested_patch.get("overrideTimeOfDay"), False)
+            self.assertIs(nested_patch.get("renderPlayers"), True)
+
+            # 4. --project <dir> works from an unrelated CWD and keeps outputs inside <proj>
+            rb = _run_mcut("badge", "render", "--project", str(proj), "--player", "AliceFixed", "--color", "#E53935", cwd=other_cwd)
+            self.assertEqual(rb.returncode, 0, rb.stderr)
+            rb_out = Path(json.loads(rb.stdout)["output"])
+            self.assertTrue(rb_out.is_relative_to(proj / "badges"))
+            self.assertEqual(list(other_cwd.glob("*.png")), [])
+
+            # 5. Live project.json nickname refresh & preserving default-white edited subtitle text
+            (proj / "voice" / "transcript.json").write_text(
+                json.dumps(
+                    {
+                        "utterances": [
+                            {"id": "u1", "start": 1.0, "end": 2.0, "speaker": uid_alice, "mc_id": "AliceFixed", "nickname": "旧昵称", "text": "原始错别字"}
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (proj / "timeline.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "width": 640,
+                        "height": 360,
+                        "fps": 30,
+                        "transcript": "voice/transcript.json",
+                        "shots": [
+                            {"id": "s1", "file": "renders/dummy.mp4", "in_sec": 0.0, "out_sec": 5.0, "replay_start_sec": 0.0, "replay_end_sec": 5.0, "view_type": "pov", "pov_player": "AliceFixed"}
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            r_sub1 = _run_mcut("timeline", "extract-subtitles", str(proj), cwd=other_cwd)
+            self.assertEqual(r_sub1.returncode, 0, r_sub1.stderr)
+            sub_file = proj / "subtitles.json"
+            self.assertTrue(sub_file.exists())
+            sub_doc = json.loads(sub_file.read_text(encoding="utf-8"))
+            self.assertEqual(sub_doc["subtitles"][0]["nickname"], "小丽")
+            # Edit text while leaving color="" (default white)
+            sub_doc["subtitles"][0]["text"] = "人工校对正确文本"
+            sub_file.write_text(json.dumps(sub_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            r_sub2 = _run_mcut("timeline", "extract-subtitles", str(proj), cwd=other_cwd)
+            self.assertEqual(r_sub2.returncode, 0, r_sub2.stderr)
+            sub_doc2 = json.loads(sub_file.read_text(encoding="utf-8"))
+            self.assertEqual(sub_doc2["subtitles"][0]["text"], "人工校对正确文本")
+            self.assertEqual(sub_doc2["subtitles"][0]["color"], "")
+
+            # 6. ASR config.json backend/language respected when CLI args are left at default ""
+            p_cfg = json.loads((proj / "config.json").read_text(encoding="utf-8"))
+            p_cfg["asr"]["backend"] = "sherpa-onnx"
+            p_cfg["asr"]["language"] = "en"
+            (proj / "config.json").write_text(json.dumps(p_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            mf = proj / "voice" / "voice_manifest.json"
+            mf.write_text(json.dumps({"replay": "demo.zip", "tracks": []}), encoding="utf-8")
+            seen_runner: dict[str, str] = {}
+
+            def _capture_init_backend(self_runner):
+                seen_runner["backend"] = self_runner.backend
+                seen_runner["language"] = self_runner.language
+                self_runner._engine = None
+
+            with mock.patch.object(voice._ASRRunner, "_init_backend", _capture_init_backend):
+                voice.run_transcribe_core(
+                    manifest_path=mf,
+                    output_path=proj / "voice" / "t_out.json",
+                    project_path=proj,
+                )
+            self.assertEqual(seen_runner["backend"], "sherpa-onnx")
+            self.assertEqual(seen_runner["language"], "en")
+
+            # 7. studio.cmd_review opens browser at most once on cold start
+            dummy_vid = proj / "outputs" / "preview.mp4"
+            dummy_vid.write_bytes(b"mp4")
+            fake_args = studio.argparse.Namespace(
+                video=str(dummy_vid),
+                project=str(proj),
+                timeline="",
+                title="test",
+                port=18765,
+                no_browser=False,
+                wait=False,
+                timeout=5,
+                output="",
+                keep_annotations=False,
+            )
+            with (
+                mock.patch.object(
+                    studio,
+                    "ensure_studio_running",
+                    return_value={"url": "http://127.0.0.1:18765", "token": "t", "started_now": True},
+                ) as m_ensure,
+                mock.patch.object(
+                    studio,
+                    "_control_request",
+                    return_value={"revision": 1, "client_active": False},
+                ),
+                mock.patch.object(studio.webbrowser, "open") as m_open,
+            ):
+                studio.cmd_review(fake_args)
+                self.assertIs(m_ensure.call_args.kwargs.get("open_browser"), False)
+                self.assertEqual(m_open.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
