@@ -11,7 +11,7 @@ MineCut 把一局游戏的多份 Flashback 录像放到同一条时间线上。�
 | 要交代全场局势 | [补拍上帝视角](#补拍上帝视角) | 无游戏 HUD，有玩家头顶名字和同步原声 |
 | 已有分镜或批注 | [分镜与字幕](#分镜与字幕) → [预览与审片](#预览与审片) | 可定位到具体版本、镜头和台词，确认后从母版渲染 |
 
-> **自动化边界**：Flashback Director 0.2.0 能开回放、运镜和导出，但没有直接进入原生 `Spectate` 的工具。原生 POV 需要获授权的 Agent 或操作者在 Flashback 界面选择玩家。`mcut prepare --require-spectate` 负责导入和复用，不会替你点按钮；缺原生素材就停止。普通 `mcut prepare` 可能导出的是头部跟随镜头。
+> **玩家 POV 只用原生 Spectate**。Flashback Director 0.2.0 能开回放、运镜和导出，但不能直接进入 Spectate。由获授权的 Agent 或操作者在 Flashback 界面选择玩家并导出。`mcut prepare` 只导入或复用已确认的原生视角，不启动游戏，缺少任一录制者的素材就停止。
 
 ## 安装
 
@@ -44,7 +44,7 @@ pnpm --dir web run build
 
 已有合格母版时，复用、同步、预览和渲染不需要启动 Minecraft。需要导出时，在 HMCL 准备与录制版本匹配的 Fabric 实例，使用兼容的 [Fabric API](https://modrinth.com/mod/fabric-api)、[Flashback](https://modrinth.com/mod/flashback/versions) 和 [Flashback Director MCP](https://github.com/seetch/flashback-director-mcp/releases/latest)。需要还原模组语音时确认 Simple Voice Chat 及录像中的语音数据可用。录制新素材前检查 **Record First Person**，需要流畅转头时检查 **First-person Updates**。旧包缺少的数据不能靠导出开关补录。
 
-`mcut mc` 和 `prepare` 直接使用本机 Director 桥。若要让 Agent 调用 `director_*` 工具，另从 Director 发布页取得与模组匹配的 `flashback-director-mcp.mjs`（不随本仓库分发），放在固定路径，用 Node.js 18+ 生成客户端配置：
+`mcut mc` 使用本机 Director 桥检查游戏状态。若要让 Agent 调用 `director_*` 工具，另从 Director 发布页取得与模组匹配的 `flashback-director-mcp.mjs`（不随本仓库分发），放在固定路径，用 Node.js 18+ 生成客户端配置：
 
 ```powershell
 node .\tools\flashback-director-mcp.mjs --print-config vscode
@@ -116,7 +116,7 @@ ffmpeg -hide_banner -nostdin -ss 4 -t 6 -i renders\spectate_tick2_Steve.mp4 -map
 看过每份文件再传 `--spectate ID=T`。以下沿用四人三包示例，第四人 Lin 有独立录像时再追加他的参数。实际 ID、起点和主包路径按本局替换。优先选从开局录到结束、能听全队的包作为 `--voice-replay`，它同时决定同步基准；晚录包可能漏掉开局对白。参数表示你已验收原始 MP4，**不会自动识别画面里的玩家或 HUD**。
 
 ```powershell
-mcut prepare --require-spectate --spectate Steve=2 --spectate Alex=0 --spectate Kai=3 --voice-replay replays\Steve_match.zip
+mcut prepare --spectate Steve=2 --spectate Alex=0 --spectate Kai=3 --voice-replay replays\Steve_match.zip
 mcut status
 ```
 
@@ -124,11 +124,11 @@ mcut status
 
 | 需要 | 命令或处理 |
 | --- | --- |
-| 首次仅测 Steve 的单包项目 | `mcut prepare --require-spectate --spectate Steve=2 --skip-asr` |
-| 已导入，补代理或验证缓存 | `mcut prepare --require-spectate --skip-asr --no-auto-start-mc`；命中时母版和代理均为 `skipped: true` |
+| 首次仅测 Steve 的单包项目 | `mcut prepare --spectate Steve=2 --skip-asr` |
+| 已导入，补代理或验证缓存 | `mcut prepare --skip-asr`；命中时母版和代理均为 `skipped: true` |
 | 仅补转录 | `mcut prepare --skip-pov --voice-replay replays\Steve_match.zip`；用一份能听全队的包，不混合重复语音 |
-| 允许近似镜头 | 普通 `mcut prepare` 可生成 `camera: head_track_v2`，不是原生 POV；旧手工素材可能标记 `legacy`，需另验 |
-| 录制包或原始视频变过 | 先备份，核实录制者、入点和新文件，重新导出或确认后再传 `--spectate`。`prepare --force` 不会操作 Spectate 界面 |
+| 旧项目仍引用 `pov_<ID>.mp4` | 旧跟随镜头可能周期性抖动，已停止使用。重新导出并导入原生视角，再从分镜重新构建或手动替换旧镜头和音轨，不要仅改文件名 |
+| 录制包或原始视频变过 | 先备份，核实录制者、入点和新文件，重新导出或确认后再传 `--spectate`。`prepare --force` 只强制重建代理和转录 |
 
 母版在 `renders\native_<ID>.mp4`，全长代理在 `renders\proxy\`（最大 640×360、15 fps）。非零入点对齐会重编码并占用额外空间。缺有效代理时看板和预览可回退母版。完成本轮导出后运行 `mcut mc stop`，恢复托管前的 `options.txt`、临时模组与 Director 配置。后面可离线剪辑。
 
@@ -241,7 +241,7 @@ mcut studio stop
 | --- | --- |
 | 回放进不去、启动失败 | 版本、窗口化、启动日志；曾遇到 Extras 1.3.3 与 Flashback 0.50.0 冲突。不要批量启用所有同前缀模组 |
 | 能看见自己的模型，镜头不动 | 可能已丢失旁观。查入点、当前播放头、相机轨，重新 Spectate 后直接导出 |
-| 镜头会转却没有手或快捷栏 | 核对 `camera` 是否为 `spectate`、第一人称数据和 Hotbar；不要用跟随镜头替代 |
+| 镜头抖动或没有手、快捷栏 | 播放一小段连续画面，不只看每秒抽帧。核对原生旁观、第一人称数据和 Hotbar，不用头部跟随 |
 | 计分板或名字消失 | 区分右侧 Scoreboard、上方 Boss Bar、世界内 Nametags 和后期铭牌；检查上个场景的隐藏设置 |
 | 字幕或声音错位 | 查主包、偏移正负、入点是否重复扣除、时间轴是否已重建、批注对应的版本 |
 | 缓存不能复用 | 先检查原始文件、录制包、参数、旁边的 `.minecut.json`，不要先删缓存或强制覆盖 |

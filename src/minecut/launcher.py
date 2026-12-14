@@ -148,51 +148,6 @@ def query_bridge(bridge_path: Path, call_status: bool = False) -> dict[str, Any]
         return None
 
 
-def call_director_tool(
-    bridge_path: Path,
-    tool: str,
-    args: dict[str, Any] | None = None,
-    timeout: float = 120.0,
-) -> Any:
-    """Invoke a Flashback Director mod tool over the authenticated local 127.0.0.1 HTTP bridge."""
-    import requests
-
-    if not bridge_path.exists():
-        raise MineCutError(
-            "Flashback Director MCP 未连接（bridge.json 不存在）。",
-            hint="请先运行 mcut mc start，或在 mcut prepare 时保持自动启动 Minecraft 开启。",
-        )
-    try:
-        info = json.loads(bridge_path.read_text(encoding="utf-8"))
-        port = int(info["port"])
-        token = str(info["token"])
-    except Exception as exc:
-        raise MineCutError(f"无法解析 Flashback Director bridge 文件: {bridge_path}: {exc}") from exc
-
-    short_name = tool[len("director_"):] if tool.startswith("director_") else tool
-    headers = {"Authorization": f"Bearer {token}"}
-    try:
-        resp = requests.post(
-            f"http://127.0.0.1:{port}/call",
-            json={"tool": short_name, "args": args or {}},
-            headers=headers,
-            timeout=timeout,
-        )
-    except requests.RequestException as exc:
-        raise MineCutError(f"调用 Flashback Director `{short_name}` 失败: {exc}") from exc
-
-    if resp.status_code == 401:
-        raise MineCutError("Flashback Director Bridge 鉴权失效（游戏可能已重启），请重试。")
-    try:
-        data = resp.json()
-    except Exception as exc:
-        raise MineCutError(f"Flashback Director `{short_name}` 返回非 JSON 响应 (HTTP {resp.status_code})") from exc
-    if not data.get("ok"):
-        code = f"[{data['code']}] " if data.get("code") else ""
-        raise MineCutError(f"Flashback Director `{short_name}` 错误: {code}{data.get('error', resp.status_code)}")
-    return data.get("result")
-
-
 def _same_game_dir(a: str | Path, b: str | Path) -> bool:
     sa, sb = str(a or "").strip(), str(b or "").strip()
     if not sa or not sb:

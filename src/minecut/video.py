@@ -120,11 +120,6 @@ def build_atempo_chain(factor: float) -> str:
     return ",".join(parts)
 
 
-def escape_ffmpeg_filter_path(p: Path) -> str:
-    s = str(p.resolve()).replace("\\", "/")
-    return s.replace(":", r"\:").replace("'", r"\'")
-
-
 def badge_overlay_expr(position: str, margin_x: int = 32, margin_y: int = 24) -> str:
     pos = (position or "top-center").lower()
     if pos == "top-left":
@@ -606,21 +601,10 @@ def _find_player_in_project(base_dir: Path, pov_player: str) -> tuple[dict[str, 
 
 
 def _lookup_pov_video_for_player(base_dir: Path, pov_player: str) -> Path | None:
-    """Auto-resolve pre-exported full POV video (`renders/pov_<mc_id>.mp4`) from project.json or renders/."""
+    from .proxies import player_master
+
     p, _ = _find_player_in_project(base_dir, pov_player)
-    if p:
-        pv = str(p.get("pov_video") or "").strip()
-        if pv:
-            cand = resolve_rel_path(pv, base_dir)
-            if cand.exists():
-                return cand
-        mc_id = str(p.get("mc_id") or "").strip()
-        if mc_id:
-            cand2 = base_dir / "renders" / f"pov_{safe_filename(mc_id)}.mp4"
-            if cand2.exists():
-                return cand2
-    cand3 = base_dir / "renders" / f"pov_{safe_filename(pov_player)}.mp4"
-    return cand3 if cand3.exists() else None
+    return player_master(base_dir, p) if p else None
 
 
 def timeline_signature(data: dict[str, Any]) -> str:
@@ -724,6 +708,8 @@ def cmd_timeline_init(args: argparse.Namespace) -> None:
 
 
 def cmd_timeline_add(args: argparse.Namespace) -> None:
+    from .proxies import validate_clip
+
     p = resolve_project_file(args.project, "timeline.json")
     base_dir = p.parent
     data = load_timeline(p)
@@ -733,12 +719,13 @@ def cmd_timeline_add(args: argparse.Namespace) -> None:
     used_auto_pov = False
     if args.file:
         file_resolved = resolve_rel_path(args.file, base_dir)
+        validate_clip(file_resolved)
     elif args.view_type == "pov" and args.pov_player:
         auto_pov = _lookup_pov_video_for_player(base_dir, args.pov_player)
         if auto_pov is None:
             raise MineCutError(
-                f"未找到玩家 {args.pov_player} 预先导出的完整视角视频（renders/pov_<mc_id>.mp4）",
-                hint="请先执行 mcut prepare 导出全员玩家视角，或通过 --file 显式指定素材路径。",
+                f"未找到玩家 {args.pov_player} 的有效原生视角",
+                hint="请先用 mcut prepare --spectate 玩家ID=起始tick 导入已验收的旁观视频。",
             )
         file_resolved = auto_pov.resolve()
         used_auto_pov = True
@@ -749,7 +736,7 @@ def cmd_timeline_add(args: argparse.Namespace) -> None:
         if not file_resolved.exists():
             raise MineCutError(
                 f"镜头素材文件不存在: {file_resolved}",
-                hint="玩家视角应先通过 mcut prepare 导出整局 renders/pov_<mc_id>.mp4；上帝视角请在 Flashback 导出到 renders/<shot_id>.mp4。",
+                hint="玩家视角请先用 mcut prepare 导入原生旁观视频；上帝视角请在 Flashback 导出到 renders/<shot_id>.mp4。",
             )
         if file_resolved.stat().st_size == 0:
             raise MineCutError(f"镜头素材文件为空 (0 字节): {file_resolved}")
@@ -782,7 +769,7 @@ def cmd_timeline_add(args: argparse.Namespace) -> None:
             raise MineCutError(f"{args.pov_player} 无法覆盖指定的全局时间段")
     if replay_start is None and args.start_tick is not None:
         replay_start = round(float(args.start_tick) / TICKS_PER_SEC, 3)
-    elif replay_start is None and (used_auto_pov or file_resolved.name.lower().startswith("pov_")):
+    elif replay_start is None and (used_auto_pov or file_resolved.name.lower().startswith("native_")):
         # Full-replay POV export starts at replay t=0.0, so in_sec/out_sec directly map onto replay time
         replay_start = 0.0
 
@@ -837,7 +824,10 @@ def cmd_timeline_replace(args: argparse.Namespace) -> None:
     if args.view_type == "god":
         target.update(pov_player="", badge="")
     if args.file is not None:
+        from .proxies import validate_clip
+
         file_resolved = resolve_rel_path(args.file, base_dir)
+        validate_clip(file_resolved)
         if not args.allow_missing and (not file_resolved.exists() or file_resolved.stat().st_size == 0):
             raise MineCutError(f"替换素材不存在或为空: {file_resolved}")
         target["file"] = to_project_rel_path(file_resolved, base_dir)
@@ -1065,7 +1055,7 @@ def _align_entries(entries: list[dict[str, Any]], planned: list[dict[str, Any]],
 
 def cmd_timeline_render(args: argparse.Namespace) -> None:
     from .edit import check, source_start
-    from .proxies import find_proxy, staged_path
+    from .proxies import find_proxy, staged_path, validate_clip
 
     p = resolve_project_file(args.project, "timeline.json")
     base_dir = p.parent
@@ -1093,8 +1083,12 @@ def cmd_timeline_render(args: argparse.Namespace) -> None:
     height = int(data.get("height") or 1080)
     fps = float(data.get("fps") or 60)
     out = resolve_output_path(args.output, base_dir)
-    if any(out == resolve_rel_path(s[key], base_dir) for s in shots for key in ("file", "audio_file") if s.get(key)):
+    sources = {resolve_rel_path(s[k], base_dir) for s in shots for k in ("file", "audio_file") if s.get(k)}
+    if out in sources:
         raise MineCutError("不能覆盖镜头源文件")
+    if not data.get("storyboard"):
+        for path in sources:
+            validate_clip(path)
     origin = trim_start = 0.0
     trim_end = None
     if draft:
@@ -1340,10 +1334,10 @@ def register_timeline_subcommands(tl_sub: argparse._SubParsersAction[argparse.Ar
     t_add = tl_sub.add_parser("add-shot", help="添加或插入一个镜头（POV 自动关联预导出视频，铭牌通过 --badge 显式装配）")
     t_add.add_argument("project", nargs="?", default="timeline.json")
     t_add.add_argument("--id", required=True)
-    t_add.add_argument("--file", default="", help="镜头素材路径（POV 视角若已通过 mcut prepare 导出可省略，自动关联 renders/pov_<mc_id>.mp4）")
+    t_add.add_argument("--file", default="", help="镜头素材路径（已导入原生 POV 时可省略）")
     t_add.add_argument("--scene", default="")
     t_add.add_argument("--view-type", choices=["pov", "god"], default="pov", help="pov=玩家视角 / god=上帝视角")
-    t_add.add_argument("--pov-player", default="", help="玩家视角对应的玩家 MC ID 或昵称（省略 --file 时自动匹配预导出 renders/pov_<mc_id>.mp4）")
+    t_add.add_argument("--pov-player", default="", help="玩家 MC ID 或昵称（省略 --file 时自动匹配已导入的原生母版）")
     t_add.add_argument("--badge", default="", help="显式装配的顶部铭牌 PNG 路径（先通过 mcut badge render --player ... --color \"#HEX\" 生成；上帝视角留空）")
     t_add.add_argument("--badge-position", choices=["top-center", "top-left", "top-right"], default="top-center")
     t_add.add_argument("--start-tick", type=int, default=None, help="该镜头在录制包中的起始 tick（用于字幕精准重映射）")

@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from . import badges, rushes, video, voice
 from .config import MineCutError, resolve_project_file, safe_filename, to_project_rel_path
-from .proxies import save_record
+from .proxies import save_record, validate_clip
 
 
 def source_start(shot: dict[str, Any]) -> float:
@@ -175,6 +175,7 @@ def check(
     @cache
     def media(raw: str) -> dict[str, Any]:
         path = (root / raw).resolve()
+        validate_clip(path)
         if not path.is_file():
             raise MineCutError(f"素材不存在: {raw}")
         return probe_media(path)
@@ -202,7 +203,7 @@ def check(
             name = shot.get("pov_player")
             if name:
                 master = lookup_pov(root, name)
-                if master and master.resolve() != (root / shot["file"]).resolve():
+                if (master or data.get("storyboard")) and master != (root / shot["file"]).resolve():
                     errors.append(f"{sid}: 素材不属于 {name}")
                 if sync and rushes.offset_for(sync, name) != shot.get("replay_offset_sec"):
                     errors.append(f"{sid}: 同步信息已变，请重建分镜")
@@ -214,6 +215,8 @@ def check(
             end = start + last - first
             if shot.get("audio_file"):
                 audio = media(shot["audio_file"])
+                if shot.get("audio_player") and lookup_pov(root, shot["audio_player"]) != (root / shot["audio_file"]).resolve():
+                    errors.append(f"{sid}: 音轨不属于已导入的原生视角")
                 offset = shot["audio_offset_sec"]
                 if sync and offset != rushes.offset_for(sync, shot["audio_player"]):
                     errors.append(f"{sid}: 声音同步信息已变化")

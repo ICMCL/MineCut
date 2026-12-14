@@ -13,8 +13,8 @@ description: 用 MineCut (mcut) 和 Flashback Director 剪辑 Minecraft 多人�
 | --- | --- |
 | 新项目 | `mcut init -i "D:\Inbox\Steve_match.zip" "D:\Inbox\Alex_match.zip" --copy`。不加 `--copy` 会移动原件。已有 `replays\` 则用 `mcut init` 扫描 |
 | 已有项目 | 先 `mcut status`，读 `project.json`、`timeline.json`、已有分镜和反馈。不要用 `init --force`、不要盲目重导 |
-| 仅测导出、无剧情或只有试音 | 完成第 1 节，单人入点为 2 的示例：`mcut prepare --require-spectate --spectate Steve=2 --skip-asr`。交付母版、代理、验收帧和已知限制，不写剧情、不发起审片 |
-| 已有全员原生母版 | `mcut prepare --require-spectate --skip-asr --no-auto-start-mc` 核对缓存；若需转录，去掉 `--skip-asr`，保留本局指定的 `--voice-replay` |
+| 仅测导出、无剧情或只有试音 | 完成第 1 节，单人入点为 2 的示例：`mcut prepare --spectate Steve=2 --skip-asr`。交付母版、代理、验收帧和已知限制，不写剧情、不发起审片 |
+| 已有全员原生母版 | `mcut prepare --skip-asr` 核对缓存；若需转录，去掉 `--skip-asr`，保留本局指定的 `--voice-replay` |
 | 已有批注 | 跳到第 5 节，先对应审片版本，别用当前时间轴解释旧视频 |
 
 命令逐条执行，检查退出码和 JSON。环境问题先 `mcut doctor`，参数用 `mcut <子命令> --help`。本次启动的游戏导出完即 `mcut mc stop`，任务中断也要确认是否仍在导出，别关闭用户自己的实例。
@@ -42,7 +42,7 @@ description: 用 MineCut (mcut) 和 Flashback Director 剪辑 Minecraft 多人�
 ### 每包只从游戏导出一次高清视频
 
 1. `mcut mc status`，必要时 `mcut mc start`，确认窗口化、版本匹配。使用已配置的 Flashback 和 Director，不新增模组。回放加载失败先看日志；实测 Flashback 0.50.0 与 Extras 1.3.3 可冲突，不要批量启用 `flashback*`。
-2. Director 0.2.0 无直接 Spectate 工具。用已获授权的桌面界面进入 **Flashback → Load replay from file…**，或 `director_open_replay` 打开对应 ZIP。无界面操作权限时说明卡在哪个玩家、哪个步骤，交给用户完成旁观导出。不要把普通 `prepare` 当作替代。
+2. Director 0.2.0 无直接 Spectate 工具。用已获授权的桌面界面进入 **Flashback → Load replay from file…**，或 `director_open_replay` 打开对应 ZIP。无界面操作权限时说明卡在哪个玩家、哪个步骤，交给用户完成旁观导出。`prepare` 不启动游戏，也不代替导出。
 3. 选择无相机轨的独立场景，确保录制者未被隐藏。暂停，打开 **Player List**，逐 tick 找到录制者首次出现的时刻 `T`。按 `I` 标入点，再点该玩家 **Spectate**。看见第一人称后不要往回拖。**播放头 = 导出起点 = T**，终点设为当前包总 tick，检查没有沿用旧出点。
 4. 按表检查 Visuals。File → Export Video，`No GUI` 不勾，1920×1080、60 fps、MP4、Record Audio、Stereo，保留原始昼夜天气。另存为时填项目内绝对路径；`--spectate ID=T` **严格按** `renders\spectate_tick<T>_<ID>.mp4` 查找，不搜游戏默认目录。等文件写完再检查，不在导出过程中重开回放。
 5. **验收磁盘上的 MP4**。不要把编辑器画面、`Now spectating`、导出成功弹窗或时长正确当作证据。先探测、抽帧，然后打开 PNG，听一段确有对白或游戏声的片段。
@@ -61,7 +61,7 @@ ffmpeg -hide_banner -nostdin -ss 4 -t 6 -i renders\spectate_tick2_Steve.mp4 -map
 | 实测现象 | 处理 |
 | --- | --- |
 | 刚才明明在旁观，MP4 却不动、看见自己跑远或穿模 | 导出可能回退到玩家生成之前。重新确认 `T`，先设入点再 Spectate。在一份 457 tick 录像中 `T=2` 成功，`T=0` 失败；**不是所有包都从 2 开始** |
-| 镜头会转，但缺手部、快捷栏或血条 | 看是否误用了 `TRACK_ENTITY`。首尾两帧 HEAD 跟随也不是原生旁观。确认 Hotbar、No GUI 和录制时的 Record First Person；缺录的数据不能补造 |
+| 镜头抖动，或缺手部、快捷栏、血条 | 播放数秒或检查连续帧。实测旧跟随镜头在 60 fps 下每 3 帧循环抖动，逐秒抽帧会漏检。禁止用旧 `pov_<ID>.mp4` 或其代理冒充原生视角。确认 Spectate、Hotbar、No GUI 和录制时的 Record First Person |
 | 没看见分数 | 找到真实比赛时段，检查右侧计分板具体数值，不能用上方血条代替。若整包没有该信息，报告未能验证，不伪造 |
 | 时长对不上 | 原始视频秒数约为 `(总 tick − T) / 20`。确认起止点、帧率、速度轨；不要靠改文件名或随意拉伸过关 |
 
@@ -69,14 +69,14 @@ ffmpeg -hide_banner -nostdin -ss 4 -t 6 -i renders\spectate_tick2_Steve.mp4 -map
 
 ```powershell
 # 例：四人三包，Lin 未录制。若他也有录像，验收后再追加对应 --spectate 参数。
-mcut prepare --require-spectate --spectate Steve=2 --spectate Alex=0 --spectate Kai=3 --voice-replay replays\Steve_match.zip
+mcut prepare --spectate Steve=2 --spectate Alex=0 --spectate Kai=3 --voice-replay replays\Steve_match.zip
 mcut status
 ```
 
-- `--spectate ID=T` 是**人工或 Agent 看过成片后的确认**，不是让 Director 点按钮。只传有独立录像的玩家。`--require-spectate` 阻止回退到近似机位。只有用户接受近似镜头时才用普通 `mcut prepare`，并标注 `head_track_v2` 或来源未知的 `legacy`。
+- `--spectate ID=T` 是**人工或 Agent 看过成片后的确认**，不是让 Director 点按钮。只传有独立录像的玩家。缺任何录制者的原生素材就停下来补拍。旧项目导入后，从分镜重新构建或逐个替换旧镜头及音轨，不能只改文件名。
 - 核对每路 `pov_exports.camera` 为 `spectate`，`has_pov`、`has_proxy` 都为真。MineCut 用首帧和静音补齐开头，例：`T=2` 补 0.1 秒。保留原始视频和 `.minecut.json`。高清 `renders\native_<ID>.mp4` 用于正片，`renders\proxy\` 全长 15 fps、最大 640×360 用于观察。不二次调用游戏拍代理。
 - `--voice-replay` 同时选主语音包和同步基准，优先全程、听得全的那份，晚录包会漏开局。有效转录看 `voice\script.md`、`voice\transcript.json`。只补转录用 `mcut prepare --skip-pov --voice-replay replays\Steve_match.zip`。若没有有效语音，查看 `asr.reason`，不要编造对话。
-- 无需继续用游戏就 `mcut mc stop`，还原临时模组、配置及 `options.txt`。测导出时再运行 `mcut prepare --require-spectate --skip-asr --no-auto-start-mc`，检查母版和代理 `skipped: true`，再报告。
+- 无需继续用游戏就 `mcut mc stop`，还原临时模组、配置及 `options.txt`。测导出时再运行 `mcut prepare --skip-asr`，检查母版和代理 `skipped: true`，再报告。
 
 ## 2. 同步后再找故事
 

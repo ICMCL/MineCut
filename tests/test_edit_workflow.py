@@ -11,8 +11,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from minecut import config, prepare, proxies, rushes, video
-from test_minecut import _make_synthetic_replay_zip, _mcut_json, _run_mcut
+from minecut import config, prepare, rushes, video
+from test_minecut import _make_synthetic_replay_zip, _mcut_json
 
 
 class TestEditWorkflow(unittest.TestCase):
@@ -32,12 +32,12 @@ class TestEditWorkflow(unittest.TestCase):
             with zipfile.ZipFile(replay, "w") as z:
                 z.writestr("metadata.json", json.dumps({"total_ticks": 80}))
             config.save_json(root / "project.json", {"players": [{"mc_id": "Silent", "replay_zip": replay.name}]})
-            master = root / "renders" / "pov_Silent.mp4"
+            master = root / "renders" / "spectate_tick0_Silent.mp4"
             master.parent.mkdir()
             video.run_cmd(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                            "color=black:s=320x180:d=2[b];color=white:s=320x180:d=2[w];[b][w]concat=n=2",
-                           "-c:v", "libx264", str(master)], capture=True)
-            result = prepare.run_prepare_project(root, auto_start_mc=False)
+                           "-f", "lavfi", "-i", "anullsrc=d=4", "-c:v", "libx264", "-c:a", "aac", str(master)], capture=True)
+            result = prepare.run_prepare_project(root, spectate=["Silent=0"], width=320, height=180, fps=25)
             self.assertTrue(result["asr"]["skipped"])
             self.assertEqual(result["asr"]["utterance_count"], 0)
             event = _mcut_json(root, "analyze")["candidates"][0]
@@ -50,30 +50,31 @@ class TestEditWorkflow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
-            def run(*args):
-                return _mcut_json(root, *args)
+            def run(*args, exit_code=0):
+                return _mcut_json(root, *args, exit_code=exit_code)
 
             players = []
+            (root / "renders").mkdir()
             for name, color, hz in [("A", "red", 440), ("B", "blue", 800)]:
-                master = root / f"pov_{name}.mp4"
+                raw = root / "renders" / f"spectate_tick0_{name}.mp4"
                 replay = root / f"{name}.zip"
-                uid = _make_synthetic_replay_zip(replay, name)
+                uid = _make_synthetic_replay_zip(replay, name, ticks=100)
                 Image.new("RGB", (64, 64), color).save(root / f"{name}.png")
                 players.append(dict(mc_id=name, uuid=uid, names=[name], replay_zip=replay.name,
-                                    pov_video=master.name, avatar_path=f"{name}.png"))
+                                    avatar_path=f"{name}.png"))
                 video.run_cmd(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=960x540:r=30:d=5",
                                "-f", "lavfi", "-i", f"sine=frequency={hz}:duration=5", "-c:v", "libx264",
-                               "-preset", "ultrafast", "-c:a", "aac", str(master)], capture=True)
-                proxies.save_record(proxies.sidecar(master), {"source": {"replay": proxies.fingerprint(replay)}})
-                proxies.prepare_proxy(master, 5, "ffmpeg", "ffprobe", force=False)
+                               "-preset", "ultrafast", "-c:a", "aac", str(raw)], capture=True)
             config.save_json(root / "project.json", {"players": players})
+            run("prepare", "--spectate", "A=0", "--spectate", "B=0", "--skip-asr",
+                "--width", "960", "--height", "540", "--fps", "30")
             config.save_json(root / "timeline.json", video.default_timeline_data(
                 width=960, height=540, fps=30, replay="A.zip", transcript="tr.json"))
             config.save_json(root / "tr.json", {"utterances": [
                 dict(id="u0001", speaker="A", start=1.25, end=1.75, text="start"),
                 dict(id="u0002", speaker="B", start=2.3, end=2.7, text="end"),
             ]})
-            self.assertNotEqual(_run_mcut("sync", cwd=root).returncode, 0)
+            self.assertEqual(run("sync", exit_code=1)["unresolved"], ["B"])
             run("sync", "--offset", "B=1")
             event = run("analyze")["candidates"][0]
             sheet = run("inspect", "--event", event["id"], "--step", "2")
@@ -126,14 +127,13 @@ scenes:
             run("timeline", "switch-pov", "--id", "one", "--player", "B")
             tl = video.load_timeline(root / "timeline.json")
             shot = tl["shots"][0]
-            self.assertEqual((shot["file"], shot["in_sec"], shot["out_sec"]), ("pov_B.mp4", 0, 1))
+            self.assertEqual((shot["file"], shot["in_sec"], shot["out_sec"]), ("renders/native_B.mp4", 0, 1))
             self.assertIn("badge_B_0000FF", shot["badge"])
             run("timeline", "split", "--id", "one", "--at", "0.5", "--as", "half")
             subs = rushes.read_json(root / "subtitles.json")["subtitles"]
             self.assertEqual([(u["text"], u["color"]) for u in subs[-2:]], [("end", "#FF0000"), ("replay", "#0000FF")])
-            blocked = _run_mcut("timeline", "render", "-o", "pov_A.mp4", cwd=root)
-            self.assertNotEqual(blocked.returncode, 0)
-            self.assertIn("不能覆盖镜头源文件", blocked.stderr)
+            blocked = run("timeline", "render", "-o", "renders/native_A.mp4", exit_code=1)
+            self.assertIn("不能覆盖镜头源文件", blocked["error"])
             final = run("timeline", "render", "-o", "final.mp4")
             self.assertEqual((final["proxy_hits"], final["rendered"]["width"]), (0, 960))
             audio = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(root / "final.mp4"),
@@ -141,11 +141,11 @@ scenes:
             samples = np.frombuffer(audio, dtype="<f4")
             peak = np.fft.rfftfreq(len(samples), 1 / 8000)[np.argmax(abs(np.fft.rfft(samples)))]
             self.assertAlmostEqual(peak, 440, delta=4)
-            failed = _run_mcut("timeline", "trim", "--id", "two", "--end-delta", "20", cwd=root)
-            self.assertNotEqual(failed.returncode, 0)
+            failed = run("timeline", "trim", "--id", "two", "--end-delta", "20", exit_code=1)
+            self.assertIn("切片越界", failed["error"])
             self.assertEqual(run("timeline", "check")["shot_count"], 4)
             run("timeline", "replace-shot", "--id", "two", "--pov-player", "A")
             changed = video.load_timeline(root / "timeline.json")["shots"][2]
-            self.assertEqual((changed["file"], changed["in_sec"]), ("pov_A.mp4", 2))
-            self.assertNotEqual(_run_mcut("timeline", "check", cwd=root).returncode, 0)
-            self.assertNotEqual(_run_mcut("preview", cwd=root).returncode, 0)
+            self.assertEqual((changed["file"], changed["in_sec"]), ("renders/native_A.mp4", 2))
+            self.assertIn("字幕已过期", run("timeline", "check", exit_code=1)["errors"][0])
+            self.assertIn("字幕已过期", run("preview", exit_code=1)["error"])

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sys
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterator
@@ -37,9 +37,7 @@ def staged_path(target: Path) -> Iterator[Path]:
     try:
         yield pending
     finally:
-        # On Windows Director can still hold a timed-out export open.
-        with suppress(PermissionError):
-            pending.unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
 
 
 def sidecar(media: Path) -> Path:
@@ -88,6 +86,42 @@ def check_video(path: Path, ffprobe: str, expected_sec: float, *, fps: float | N
     return duration
 
 
+def _native_source(master: Path) -> dict[str, Any] | None:
+    record = read_record(sidecar(master))
+    source = record.get("source")
+    if record.get("legacy") or not isinstance(source, dict) or source.get("camera") != "spectate":
+        return None
+    try:
+        if record.get("output") != fingerprint(master):
+            return None
+        for key in ("replay", "raw"):
+            original = source[key]
+            if original != fingerprint(Path(original["path"])):
+                return None
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    return source
+
+
+def player_master(root: Path, player: dict[str, Any]) -> Path | None:
+    if not player.get("pov_video") or not player.get("replay_zip"):
+        return None
+    master = (root / player["pov_video"]).resolve()
+    source = _native_source(master)
+    if not source or source.get("mc_id") != player.get("mc_id"):
+        return None
+    if Path(source["replay"]["path"]) != (root / player["replay_zip"]).resolve():
+        return None
+    return master
+
+
+def validate_clip(path: Path) -> None:
+    """Old timelines can still reference retired masters or their proxies directly."""
+    managed = path.name.lower().startswith(("pov_", "native_")) or sidecar(path).exists()
+    if managed and not _native_source(path):
+        raise MineCutError(f"不可用的 POV 素材: {path}。请用 mcut prepare --spectate 导入原生视角并更新镜头。")
+
+
 def find_proxy(master: Path) -> Path | None:
     """Return only an unchanged, previously validated proxy of this exact master."""
     proxy = master.parent / "proxy" / master.name
@@ -96,13 +130,14 @@ def find_proxy(master: Path) -> Path | None:
         if (record.get("settings") != _PROXY_OPTIONS or record.get("source") != fingerprint(master)
                 or record.get("output") != fingerprint(proxy)):
             return None
-        replay = read_record(sidecar(master))["source"]["replay"]
-        return proxy if replay == fingerprint(Path(replay["path"])) else None
+        return proxy if _native_source(master) else None
     except (OSError, KeyError, TypeError, ValueError):
         return None
 
 
 def prepare_proxy(master: Path, duration: float, ffmpeg: str, ffprobe: str, *, force: bool) -> dict[str, Any]:
+    if not _native_source(master):
+        raise MineCutError(f"缺少有效的原生 Spectate 母版，不能生成代理: {master}")
     proxy = master.parent / "proxy" / master.name
     source = fingerprint(master)
     skipped = not force and find_proxy(master) is not None

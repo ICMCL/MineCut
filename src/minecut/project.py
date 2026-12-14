@@ -83,11 +83,6 @@ def get_player_names(player: dict[str, Any]) -> list[str]:
     return out
 
 
-def get_player_display_name(player: dict[str, Any]) -> str:
-    names = get_player_names(player)
-    return names[0] if names else str(player.get("mc_id") or "").strip()
-
-
 def _clean_player_entry(p: dict[str, Any], project_dir: Path) -> dict[str, Any]:
     mc_id = str(p.get("mc_id") or "").strip()
     names = get_player_names(p)
@@ -472,7 +467,7 @@ def sync_project_from_replays(
     )
 
     next_hint = (
-        "请打开或编辑 project.json，为每位玩家的 names 列表补充实际称呼与别名（第一项为显示称呼，如 [\"老科\", \"科科\"]）；如需调整本项目的实例目录、内存或 ASR 模型可直接编辑 config.json；确认无误后执行 mcut prepare。"
+        "请在 project.json 中补充玩家 names（首项为显示称呼）。用 Flashback Spectate 导出每位录制者的第一人称视频，验收后执行 mcut prepare --spectate 玩家ID=起始tick。"
         if zips
         else "项目目录与独立 config.json 已初始化！请将 Flashback .zip 放入 replays/ 后再次执行 mcut init，或直接执行 mcut init -i <zip1> <zip2>。"
     )
@@ -509,7 +504,7 @@ def cmd_init(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    from .proxies import find_proxy
+    from .proxies import find_proxy, player_master
 
     project_dir = Path(args.project_dir).resolve()
     proj_path = project_dir / "project.json"
@@ -526,15 +521,14 @@ def cmd_status(args: argparse.Namespace) -> None:
     for p in proj.get("players", []):
         rz = str(p.get("replay_zip") or "").strip()
         rz_path = resolve_rel_path(rz, project_dir) if rz else None
-        pv = str(p.get("pov_video") or "").strip()
-        pv_path = resolve_rel_path(pv, project_dir) if pv else None
+        pv_path = player_master(project_dir, p)
         players_summary.append(
             {
                 "mc_id": p.get("mc_id"),
                 "names": get_player_names(p),
                 "has_replay": bool(rz_path and rz_path.exists()),
-                "has_pov": bool(pv_path and pv_path.exists()),
-                "has_proxy": bool(pv_path and pv_path.is_file() and find_proxy(pv_path)),
+                "has_pov": pv_path is not None,
+                "has_proxy": bool(pv_path and find_proxy(pv_path)),
             }
         )
 
