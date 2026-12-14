@@ -9,7 +9,8 @@ description = "AI-agent-driven multiplayer Minecraft Flashback video editing too
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "Pillow>=10.0",
+    "Pillow>=10.1",
+    "PyYAML>=6.0",
     "numpy>=1.24",
     "fastapi>=0.115",
     "uvicorn>=0.32",

@@ -335,12 +335,11 @@ def sync_project_from_replays(
             and matched_key is not None
             and not players_by_key[matched_key]["mc_id"].lower().startswith("unknown_")
         )
-        eff_owner_id = players_by_key[matched_key]["mc_id"] if resolved_by_user else rec["mc_id"]
-        eff_owner_uuid = (
-            players_by_key[matched_key].get("uuid") or rec["uuid"]
-            if resolved_by_user
-            else rec["uuid"]
-        )
+        if resolved_by_user and matched_key is not None:
+            eff_owner_id = players_by_key[matched_key]["mc_id"]
+            eff_owner_uuid = players_by_key[matched_key].get("uuid") or rec["uuid"]
+        else:
+            eff_owner_id, eff_owner_uuid = rec["mc_id"], rec["uuid"]
         eff_unresolved = False if resolved_by_user else rec["owner_unresolved"]
 
         if eff_unresolved:
@@ -510,6 +509,8 @@ def cmd_init(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
+    from .proxies import find_proxy
+
     project_dir = Path(args.project_dir).resolve()
     proj_path = project_dir / "project.json"
     timeline_path = project_dir / "timeline.json"
@@ -533,6 +534,7 @@ def cmd_status(args: argparse.Namespace) -> None:
                 "names": get_player_names(p),
                 "has_replay": bool(rz_path and rz_path.exists()),
                 "has_pov": bool(pv_path and pv_path.exists()),
+                "has_proxy": bool(pv_path and pv_path.is_file() and find_proxy(pv_path)),
             }
         )
 
@@ -574,6 +576,8 @@ def cmd_status(args: argparse.Namespace) -> None:
             "has_script_md": (voice_dir / "script.md").exists(),
         },
         "timeline_shots": shots_count,
+        "has_sync": (project_dir / "sync.json").is_file(),
+        "has_events": (project_dir / "events.json").is_file(),
         "renders": [p.name for p in renders],
         "outputs": [p.name for p in outputs],
         "has_review_feedback": feedback_path.exists(),

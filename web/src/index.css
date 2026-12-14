@@ -4,6 +4,18 @@
   body {
     font-family: "Inter", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
   }
+  button:not(:disabled), select {
+    cursor: pointer;
+  }
+}
+
+@layer components {
+  .review-chip {
+    @apply inline-flex items-center gap-1.5 rounded-lg border border-slate-700/50 bg-slate-800 px-2.5 py-1.5 font-medium text-slate-200 transition-colors hover:bg-slate-700;
+  }
+  .review-chip[aria-pressed="true"] {
+    @apply border-indigo-400/50 bg-indigo-500/25 text-indigo-100;
+  }
 }
 
 ::-webkit-scrollbar {

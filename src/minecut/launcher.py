@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -14,20 +16,25 @@ from pathlib import Path
 from typing import Any
 
 import psutil
-import requests
 
 from .config import (
     EXIT_TIMEOUT,
     MC_SESSION_STATE_PATH,
     MineCutError,
     active_mc_session_path,
-    load_config,
     resolve_effective_mc_config,
     save_json,
 )
 
 
 DISABLED_SUFFIXES = (".jar.disabled", ".jar.disable")
+
+
+def _matches_mod(name: str, prefix: str) -> bool:
+    if prefix == "flashback":
+        # The historical default must not opt in to unrelated add-ons such as Flashback Extras.
+        return bool(re.match(r"flashback(?:-director-mcp)?(?:\.jar[.]|[-_ ]v?\d)", name))
+    return name.startswith(prefix)
 
 
 # ==================== options.txt 读写 ====================
@@ -114,6 +121,8 @@ def bridge_file_path(cfg: dict[str, Any]) -> Path:
 def query_bridge(bridge_path: Path, call_status: bool = False) -> dict[str, Any] | None:
     if not bridge_path.exists():
         return None
+    import requests
+
     try:
         info = json.loads(bridge_path.read_text(encoding="utf-8"))
         port = int(info["port"])
@@ -146,6 +155,8 @@ def call_director_tool(
     timeout: float = 120.0,
 ) -> Any:
     """Invoke a Flashback Director mod tool over the authenticated local 127.0.0.1 HTTP bridge."""
+    import requests
+
     if not bridge_path.exists():
         raise MineCutError(
             "Flashback Director MCP 未连接（bridge.json 不存在）。",
@@ -222,7 +233,7 @@ def get_mc_status(
         "mc_version": mc_meta.get("mc_version", ""),
         "bridge_file": str(b_path),
         "bridge_exists": b_path.exists(),
-        "director_status": live.get("result") if bridge_online else None,
+        "director_status": live.get("result") if live and bridge_online else None,
     }
 
 
@@ -650,6 +661,10 @@ def prepare_environment(cfg: dict[str, Any], dry_run: bool = False) -> dict[str,
     prefixes = [str(p).lower() for p in (cfg.get("modPrefixes") or ["flashback"]) if str(p).strip()]
 
     lines = read_options(options_path)
+    if existing_state and "originalOptions" in existing_state:
+        original_options = existing_state["originalOptions"]
+    else:
+        original_options = options_path.read_bytes().decode("utf-8") if options_path.exists() else None
     cur_lang = get_option(lines, "lang")
     cur_fullscreen = get_option(lines, "fullscreen")
 
@@ -676,7 +691,7 @@ def prepare_environment(cfg: dict[str, Any], dry_run: bool = False) -> dict[str,
             if not entry.is_file():
                 continue
             name_low = entry.name.lower()
-            if not any(name_low.startswith(p) for p in prefixes):
+            if not any(_matches_mod(name_low, p) for p in prefixes):
                 continue
             matched_suf = next((s for s in DISABLED_SUFFIXES if name_low.endswith(s)), None)
             if matched_suf:
@@ -703,6 +718,7 @@ def prepare_environment(cfg: dict[str, Any], dry_run: bool = False) -> dict[str,
         "modsDir": str(mods_dir),
         "pid": existing_state.get("pid") if existing_state else None,
         "originalLang": orig_lang,
+        "originalOptions": original_options,
         "langWasAdded": lang_was_added,
         "originalFullscreen": orig_fullscreen,
         "fullscreenWasAdded": fullscreen_was_added,
@@ -725,7 +741,14 @@ def restore_environment(cfg: dict[str, Any], dry_run: bool = False) -> dict[str,
     game_dir = Path(state["gameDir"])
     options_path = game_dir / "options.txt"
 
-    if options_path.exists():
+    if "originalOptions" in state:
+        # Minecraft also rewrites key bindings and other settings when temporary mods load.
+        if not dry_run:
+            if state["originalOptions"] is None:
+                options_path.unlink(missing_ok=True)
+            else:
+                options_path.write_bytes(state["originalOptions"].encode("utf-8"))
+    elif options_path.exists():
         lines = read_options(options_path)
         if state.get("originalLang") is not None:
             lines = set_option(lines, "lang", str(state["originalLang"]))

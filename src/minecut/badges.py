@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import colorsys
 import hashlib
 import io
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
-import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from .config import (
@@ -21,9 +20,11 @@ from .config import (
     resolve_project_file,
     resolve_rel_path,
     safe_filename,
-    save_json,
 )
 from .voice import find_skin_url_in_replay
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 FONT_CANDIDATES = [
@@ -36,6 +37,8 @@ FONT_CANDIDATES = [
 
 
 def http_get_bytes(url: str, timeout: float = 10.0) -> bytes:
+    import requests
+
     resp = requests.get(
         url,
         headers={
@@ -56,8 +59,7 @@ def crop_head_from_skin(skin_bytes: bytes, size: int = 128) -> Image.Image:
     face = skin.crop((8 * scale, 8 * scale, 16 * scale, 16 * scale))
     if w >= 64 * scale and h >= 32 * scale:
         hat = skin.crop((40 * scale, 8 * scale, 48 * scale, 16 * scale))
-        hat_arr = np.array(hat)
-        if np.any(hat_arr[:, :, 3] < 255):
+        if hat.getchannel("A").getextrema() != (255, 255):
             face = Image.alpha_composite(face, hat)
     return face.resize((size, size), Image.Resampling.NEAREST)
 
@@ -70,6 +72,8 @@ def generate_fallback_avatar(mc_id: str, size: int = 128) -> Image.Image:
     r2, g2, b2 = [int(c * 255) for c in colorsys.hsv_to_rgb((hue + 0.08) % 1.0, 0.65, 0.52)]
     grid = Image.new("RGBA", (8, 8), (r, g, b, 255))
     px = grid.load()
+    if px is None:
+        raise RuntimeError("无法初始化占位头像")
     for y in range(8):
         for x in range(4):
             bit = (digest[(y * 4 + x) // 8] >> ((y * 4 + x) % 8)) & 1
@@ -172,6 +176,8 @@ def hex_to_rgb(color: str) -> tuple[int, int, int]:
 
 def extract_dominant_color(avatar_img: Image.Image) -> str:
     """从玩家头像中提取高辨识度主色（返回 #RRGGBB）。"""
+    import numpy as np
+
     small = avatar_img.convert("RGBA").resize((16, 16), Image.Resampling.NEAREST)
     arr = np.array(small, dtype=np.float32)
 
@@ -233,6 +239,8 @@ def load_font(font_size: int, font_path: str = "") -> ImageFont.FreeTypeFont | I
 
 def dilate_alpha_circular(alpha: np.ndarray, radius: int) -> np.ndarray:
     """使用平滑圆形距离场对 alpha 通道做抗锯齿膨胀，生成圆润描边。"""
+    import numpy as np
+
     if radius <= 0:
         return alpha.copy()
     h, w = alpha.shape
@@ -271,6 +279,8 @@ def render_badge(
     font_path: str = "",
 ) -> tuple[Image.Image, str]:
     """渲染「头像 + 白色昵称 + 彩色整体描边」透明背景 PNG。"""
+    import numpy as np
+
     resolved_color = normalize_hex_color(outline_color) if outline_color else extract_dominant_color(avatar_img)
     rgb = hex_to_rgb(resolved_color)
 
@@ -282,8 +292,8 @@ def render_badge(
 
     dummy = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
     bbox = ImageDraw.Draw(dummy).textbbox((0, 0), nickname, font=font)
-    text_w = max(1, bbox[2] - bbox[0])
-    text_h = max(1, bbox[3] - bbox[1])
+    text_w = max(1, math.ceil(bbox[2] - bbox[0]))
+    text_h = max(1, math.ceil(bbox[3] - bbox[1]))
 
     gap = max(12, int(round(avatar_size * 0.24)))
     shadow_pad = 6
@@ -428,6 +438,10 @@ def cmd_fetch_avatar(args: argparse.Namespace) -> None:
 
 
 def cmd_render(args: argparse.Namespace) -> None:
+    print(json.dumps(render_from_options(args), ensure_ascii=False, indent=2))
+
+
+def render_from_options(args: argparse.Namespace) -> dict[str, Any]:
     proj_path = resolve_project_file(args.project, "project.json")
     player_query = str(args.player or args.mc_id or "").strip()
     if not player_query:
@@ -498,24 +512,18 @@ def cmd_render(args: argparse.Namespace) -> None:
     except ValueError:
         rel_out = str(out_path)
 
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "mc_id": mc_id,
-                "nickname": nickname,
-                "avatar_source": source,
-                "color": resolved_color,
-                "style": args.style,
-                "size": size,
-                "cached": cached,
-                "output": str(out_path),
-                "rel_output": rel_out,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    return {
+        "ok": True,
+        "mc_id": mc_id,
+        "nickname": nickname,
+        "avatar_source": source,
+        "color": resolved_color,
+        "style": args.style,
+        "size": size,
+        "cached": cached,
+        "output": str(out_path),
+        "rel_output": rel_out,
+    }
 
 
 def register_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

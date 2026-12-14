@@ -1,206 +1,141 @@
 ---
 name: mc-video-editing
-description: On-demand multiplayer Minecraft Flashback video editing workflow powered by the MineCut (`mcut`) CLI, combining Flashback Director MCP (director_* tools), unattended MC launch, external project scaffolding, direct project.json player setup, replay-embedded player badge rendering, per-player Simple Voice Chat extraction with free local offline ASR & colored ASS subtitles, and persistent web review handoff. Use when the user asks to edit a Minecraft multiplayer video, initialize an editing folder, launch Minecraft for Flashback, inspect replays, extract/transcribe voice chat, render player badges, compose POV/cinematic shots, export clips, or run interactive review iterations.
+description: 用 MineCut (mcut) 和 Flashback Director 剪辑 Minecraft 多人实况。适用于 ZIP 回放、原生 Spectate 第一人称导出与排错、四人同步看板、语音转录、上帝视角运镜与 HUD 设置、分镜、彩色字幕和 Studio 审片。
 ---
 
-# MineCut (`mcut`) — Minecraft 多人按需自动视频剪辑工作流
+# MineCut：先看懂整局，再决定切镜
 
-本 Skill 面向 **多人 Minecraft 实况** 的高效剪辑闭环，全部工具通过全局命令 **`mcut`**（`minecut` 包）统一调用。
+在用户指定的**外部剪辑项目根目录**运行 `mcut`，不要把媒体、缓存或审片输出写进工具仓库。示例 ID、文件名、tick 和时间点必须换成本局实值。先确认用户要**测导出**、**剪初版**还是**按批注修改**，到约定阶段就停。
 
-## 工具仓库与剪辑目录分离原则（强制遵守）
+## 从哪一步接手
 
-- **MineCut 工具仓库**仅存放源码、Skill 与本机全局默认模板（`~/.minecut/config.json` 或仓库 `config/minecut.local.json`），可通过 `mcut doctor` 一次性查看生效配置、扫描到的本机 HMCL 实例与环境健康状态，**严禁把任何具体视频项目的素材、缓存、徽章或输出写入工具仓库**。
-- **实际剪辑项目目录 `<PROJECT_DIR>`**（用户当前工作目录或指定的新项目文件夹）：存放本集视频的全部文件。Agent 应始终在 `<PROJECT_DIR>` 下直接运行 `mcut ...` 命令：
+| 当前情况 | 动作 |
+| --- | --- |
+| 新项目 | `mcut init -i "D:\Inbox\Steve_match.zip" "D:\Inbox\Alex_match.zip" --copy`。不加 `--copy` 会移动原件。已有 `replays\` 则用 `mcut init` 扫描 |
+| 已有项目 | 先 `mcut status`，读 `project.json`、`timeline.json`、已有分镜和反馈。不要用 `init --force`、不要盲目重导 |
+| 仅测导出、无剧情或只有试音 | 完成第 1 节，单人入点为 2 的示例：`mcut prepare --require-spectate --spectate Steve=2 --skip-asr`。交付母版、代理、验收帧和已知限制，不写剧情、不发起审片 |
+| 已有全员原生母版 | `mcut prepare --require-spectate --skip-asr --no-auto-start-mc` 核对缓存；若需转录，去掉 `--skip-asr`，保留本局指定的 `--voice-replay` |
+| 已有批注 | 跳到第 5 节，先对应审片版本，别用当前时间轴解释旧视频 |
 
-```text
-<PROJECT_DIR>/
-├── replays/                 # 放入每个玩家的 Flashback .zip 录制包（文件名以玩家 ID 开头）
-├── badges/                  # 按需生成的顶部「头像 + 昵称」透明 PNG 铭牌（由 mcut badge render 传参生成并复用）
-├── voice/                   # 分人切片 WAV、voice_manifest.json、transcript.json、script.md
-├── renders/                 # 预导出的全员完整玩家视角 pov_<mc_id>.mp4 与自由视角镜头 god_*.mp4
-├── outputs/                 # 各轮成片预览与定稿（preview_v1.mp4 / preview_v2.mp4 / final.mp4）
-├── cache/
-│   ├── avatars/             # 本项目提取的皮肤头像缓存
-│   └── norm/                # 单镜归一化缓存（修改局部镜头时避免重复重编码）
-├── config.json              # 本项目独立的运行配置覆写文件（默认全字段 null 自动继承全局默认，按需填值不影响其他项目）
-├── project.json             # 项目素材与玩家静态档案（mc_version / players[].names / notes，不含颜色或分队）
-├── timeline.json            # 纯文本声明式剪辑时间轴
-├── subtitles.json           # 重映射后的成片逐句字幕表（每句话单独指定 color 并可校对文本）
-└── review_feedback.json     # 用户审片批注
-```
+命令逐条执行，检查退出码和 JSON。环境问题先 `mcut doctor`，参数用 `mcut <子命令> --help`。本次启动的游戏导出完即 `mcut mc stop`，任务中断也要确认是否仍在导出，别关闭用户自己的实例。
 
----
+**独立使用自检**：`mcut init` 不传目录就在当前目录创建项目。找不到命令时用工具仓库 `.venv\Scripts\mcut.exe` 的绝对路径。项目 `config.json` 中 `gameDir` 指向匹配的实例，`ffmpegPath` / `ffprobePath` 指向可执行文件，`null` 继承默认。Studio 前端需预先在工具仓库构建（`pnpm --dir web install` 后 `pnpm --dir web run build`），不要在素材目录安装。
 
-## 多人剪辑七大铁律（强制遵守）
+## 1. 所有录制者先取全长原生 POV
 
-1. **玩家静态档案只管身份，绝不写死分队、颜色或预生成铭牌**：剪辑前通过 `mcut init` 自动生成独立的全字段 `null` 骨架 `config.json`（未覆写项填 `null` 自动继承全局默认，按版本元信息自动填入匹配的 `gameDir`）与极简 `project.json`——**`project.json` 只记录录制包 MC 版本（`mc_version`）与全员身份（`mc_id` / `uuid` / 称呼别名列表 `names`，第一项为显示主称呼，其余为语音别名）**，不写入任何队色、个人色或分队配置，也不在初始化阶段预先渲染铭牌。同局中未提交独立录制包的队友也会自动收录（`replay_zip: ""`），以便参与语音热词、字幕归属和按需铭牌。**队伍归属与配色是动态的**，由 Agent 通读剧本与画面后自行判断，**不清楚的分队或配色直接询问用户**，并在实际生成铭牌和实装字幕时按次传参。若 `mcut init` 返回的 `replays` 摘要里某包 `owner_unresolved: true`，先向用户确认归属并直接编辑 `project.json` 修改对应条目的 `mc_id` 与 `names`。
-2. **先一键准备全员原汁原味 POV + 全员按时序 ASR（`mcut prepare`）**：严禁让 Agent 手工逐个编排导出玩家视角或语音转录！必须先运行一条 **`mcut prepare`** 命令一次性完成：
-   - **按项目 `config.json` / `mc_version` 自动启动对应版本 MC + 批量导出有独立录制包玩家的完整游玩视角**（`renders/pov_<mc_id>.mp4`）：**开全所有 HUD / 显式（`no_gui: false`），不篡改时间/天气**，尽量真实还原玩家游玩视角（无独立录制包的同局队友自动跳过 POV 导出）。后续剪辑需要任何玩家视角镜头，**直接从已导出的 `renders/pov_<mc_id>.mp4` 中按 `--in-sec` / `--out-sec` 切片挑选**，不再回到 Flashback 重复导出玩家视角。
-   - **全员分人语音提取 + 免费本地 ASR（`faster-whisper`）按时间顺序转录**：按玩家 UUID 无串音拆轨，自动从 `project.json` 与 `voice_manifest.json` 注入全员的 **MC ID 与 `names` 列表全部称呼/别名** 作为 `hotwords` + `initial_prompt` 热词，输出按时间顺序排列的 `voice/transcript.json` 与可读全剧本 `voice/script.md`。
-3. **先纵观全盘写剪辑大纲和脚本，再动手剪初版**：完成 `mcut prepare` 后，**必须先通读按时间顺序排列的 `voice/script.md` 并结合各玩家视角画面（可用 `mcut clip contact-sheet` 快速浏览）**，理清整场录制的完整流程、各轮分队变化、笑点与高光，**先写出清晰的剪辑大纲和分镜脚本**；如果某一阶段的分队组合或配色从对话和画面里看不清楚，**直接询问用户确认**，再开始剪辑初版。
-4. **只有自由视角（上帝视角）才回到 Flashback 规划运镜与导出**：整片以预导出的各玩家真实视角为主线；仅在需要团战全貌、地形/建筑交代、伏击上帝视角或过渡空镜时，才通过 Flashback Director MCP 回到对应录制包规划平滑电影运镜并导出独立镜头（`renders/god_*.mp4`）。上帝视角严格使用 `HERMITE`/`EASE_IN_OUT`、低广角 FOV（`38–55`）、碰撞检测与首/中/尾三帧截图自检；**尊重原始录制时间与天气，禁止擅自覆写 `overrideTimeOfDay`**，仅在矿洞/极暗夜晚确有必要时给上帝视角开启夜视。具体参数见 [references/camera-recipes.md](references/camera-recipes.md)。
-5. **铭牌按需生成一次、显式装配到视频镜头**：凡展示**玩家视角（`view_type: "pov"`）**时，由 Agent 根据该镜头当下需要的颜色，调用 `mcut badge render --player <玩家> --color "#HEX"` **显式生成一次铭牌 PNG**（自动缓存为 `badges/badge_<mc_id>_<HEX>.png`，相同玩家与颜色再次调用直接复用，不会重复画），再通过 `mcut timeline add-shot ... --badge badges/badge_<mc_id>_<HEX>.png` 显式装配到对应镜头上。**上帝视角（`view_type: "god"`）不传 `--badge`**。
-6. **字幕必须随时间轴重映射，且每句话单独指定颜色**：**严禁把未重映射的原始全局字幕直接烧录到成片，也不要依赖配置文件里的默认颜色！** 拼好镜头时间轴后，先执行 `mcut timeline extract-subtitles -o subtitles.json --bind` 导出已对齐成片时间轴的逐句台词表，由 Agent 为 **`subtitles.json` 中的每一句话单独填入 `color`（例如 `"#E53935"`）**（并可顺手校对 ASR 错别字），最后用 `mcut timeline render --subtitles subtitles.json -o outputs\preview_v1.mp4` 烧录进成片。后续若局部增删改镜头，重跑 `extract-subtitles` 会自动保留之前已填好的逐句配色与校对文本。
-7. **默认不加 BGM**：多人实况以原声与队友语音互动为核心，**除非用户明确要求，否则不要混入背景音乐**。
+核实 `mc_version`、`game_dir`、每位录制者的 `mc_id`、`uuid`、`replay_zip`。`owner_unresolved` 先问清归属。`names[0]` 为显示名，其余为 ASR 别名；不写死分队和颜色。四人局只有三包就只做三路，第四人仍可有台词。每包记一行：**ID｜文件｜首次可旁观 tick｜原始 MP4｜画面/声音验收｜母版｜代理**。
 
----
+第四人 Lin 先查 `project.json` 的 `players`，已识别就补 `names`。缺记录时用 `mcut voice inspect replays\Steve_match.zip` 核实说话人 UUID 与身份，再补 `{"mc_id":"Lin","uuid":"<实际 UUID>","names":["小林"],"replay_zip":"","pov_video":""}`。玩家引用一律用 `mc_id`，例如 `teams: {red: [Steve, Lin], blue: [Alex, Kai]}`。无录像者不能作为 `pov` 或 `audio` 来源。
 
-## 0. 项目初始化、扫描与玩家静态档案（一条幂等 `mcut init` 搞定！）
+### 旁观与上帝视角不要混用
 
-> 所有项目级命令省略路径均默认当前工作目录 `.`；`mcut timeline *` 省略时间轴路径均默认当前目录 `timeline.json`。
+| 项目 | 玩家 POV | 上帝视角 |
+| --- | --- | --- |
+| 取景 | 原生 Spectate 录制者，无相机关键帧 | 退出 Spectate，独立自由相机 Scene |
+| 导出时的游戏 HUD | 开 Chat、Boss Bar、Title Text、**Scoreboard**、Action Bar、Hotbar | 六项全关，检查无准星、快捷栏、计分板、倒计时和聊天 |
+| 世界内玩家头顶名牌 | 保留原有可见性 | **保留**，Render Entities / Players / Nametags 都开 |
+| 同步声音 | 游戏声和玩家语音 | 同样保留，不加音效、不额外静音 |
+| 后期合成 | 加当前 POV 的头像铭牌，按说话人上字幕 | 不加 POV 铭牌；对白字幕仍按分镜处理 |
 
-### 0.1 幂等初始化 & 扫描录制包（两种等效入口）
-`mcut init` 是**完全幂等**的：自动补齐项目目录结构、生成独立的全字段 `null` 骨架 `config.json`（`null` 表示继承全局模板与内置默认值）、把 `-i` 传入的外部录制包**移动**进 `replays\`（加 `--copy` 可改为复制）、轻量扫描全部 `replays\*.zip` 并直接输出完整扫描结果（录制者、同局全员、时长、世界名、是否含语音、MC 版本）、按实例元信息精确匹配本机 HMCL 实例写入本项目 `config.json -> gameDir`，并无损更新 `project.json`（保留已填好的 `names` 与项目 `config.json` 非 `null` 覆写）：
+**右侧 Scoreboard ≠ 上方 Boss Bar ≠ 头顶 Nametags ≠ 后期头像铭牌**。不用全局隐藏 GUI 代替逐项设置。换包或换机位重新核对 Visuals、实体隐藏和空间音源；新 Scene 不等于全局设置已重置。
 
-- **方式 1（一步导入并初始化，支持传入不存在的目标目录 `[dir]` 自动递归创建）**：
-  ```powershell
-  mcut init [dir] -i "C:\Downloads\madderscientist_xxx.zip" "C:\Downloads\friend_xxx.zip"
-  # 若希望保留外部原文件，追加 --copy：
-  # mcut init [dir] -i "C:\Downloads\a.zip" --copy
-  ```
-- **方式 2（先建目录、手动放进 `replays\`、再刷新）**：
-  ```powershell
-  mcut init [dir]
-  # 把 .zip 放入 replays\ 后再运行一次，直接扫描并生成/增量更新 project.json 与 config.json：
-  mcut init [dir]
-  ```
+### 每包只从游戏导出一次高清视频
 
-### 0.2 补充玩家称呼（直接编辑 `project.json`）
-
-- 读完 `mcut init` 输出的扫描摘要后，如用户已在对话中告知或需要询问玩家实际称呼，**直接编辑 `project.json`** 更新每位玩家的 `names` 列表即可（第一项 = 铭牌/字幕主显示称呼，后续各项 = 语音别名/外号热词）；如需调整本项目的 MC 实例路径、内存或 ASR 模型，直接编辑本项目独立的 `config.json`（不影响全局模板和其他项目）：
-  ```json
-  {
-    "mc_version": "<自动识别的MC版本>",
-    "players": [
-      {
-        "mc_id": "madderscientist",
-        "uuid": "11111111-2222-3333-4444-555555555555",
-        "names": ["蔽夏", "Beshar"],
-        "replay_zip": "replays/madderscientist_xxx.zip",
-        "avatar_path": "cache/avatars/madderscientist.png",
-        "pov_video": ""
-      },
-      {
-        "mc_id": "Steve",
-        "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-        "names": ["阿史", "史蒂夫"],
-        "replay_zip": "",
-        "avatar_path": "cache/avatars/Steve.png",
-        "pov_video": ""
-      }
-    ],
-    "notes": ""
-  }
-  ```
-
----
-
-## 1. 一键前期准备：全员真实视角 POV 导出 + 按时序本地 ASR 剧本
-
-完善 `project.json` 的 `names` 后，**直接执行一条 `mcut prepare` 命令**（严禁手工逐个调 MCP 导出每个玩家 POV 或分步拆音轨）：
+1. `mcut mc status`，必要时 `mcut mc start`，确认窗口化、版本匹配。使用已配置的 Flashback 和 Director，不新增模组。回放加载失败先看日志；实测 Flashback 0.50.0 与 Extras 1.3.3 可冲突，不要批量启用 `flashback*`。
+2. Director 0.2.0 无直接 Spectate 工具。用已获授权的桌面界面进入 **Flashback → Load replay from file…**，或 `director_open_replay` 打开对应 ZIP。无界面操作权限时说明卡在哪个玩家、哪个步骤，交给用户完成旁观导出。不要把普通 `prepare` 当作替代。
+3. 选择无相机轨的独立场景，确保录制者未被隐藏。暂停，打开 **Player List**，逐 tick 找到录制者首次出现的时刻 `T`。按 `I` 标入点，再点该玩家 **Spectate**。看见第一人称后不要往回拖。**播放头 = 导出起点 = T**，终点设为当前包总 tick，检查没有沿用旧出点。
+4. 按表检查 Visuals。File → Export Video，`No GUI` 不勾，1920×1080、60 fps、MP4、Record Audio、Stereo，保留原始昼夜天气。另存为时填项目内绝对路径；`--spectate ID=T` **严格按** `renders\spectate_tick<T>_<ID>.mp4` 查找，不搜游戏默认目录。等文件写完再检查，不在导出过程中重开回放。
+5. **验收磁盘上的 MP4**。不要把编辑器画面、`Now spectating`、导出成功弹窗或时长正确当作证据。先探测、抽帧，然后打开 PNG，听一段确有对白或游戏声的片段。
 
 ```powershell
-mcut prepare
+mcut clip probe renders\spectate_tick2_Steve.mp4
+mcut clip contact-sheet renders\spectate_tick2_Steve.mp4 -o cache\Steve_raw.png --cols 4 --rows 3
+# 示例：在原始导出第 17 秒抽原尺寸帧读分数。替换成该包实际出现计分板的时间。
+ffmpeg -v error -ss 17 -i renders\spectate_tick2_Steve.mp4 -frames:v 1 cache\Steve_score.png
+# 无法试听时，按实际有声时段调整 -ss 起点、-t 时长
+ffmpeg -hide_banner -nostdin -ss 4 -t 6 -i renders\spectate_tick2_Steve.mp4 -map 0:a:0 -af "astats=measure_perchannel=none:measure_overall=Peak_level+RMS_level+Number_of_samples" -f null -
 ```
 
-这条命令会自动按顺序完成全部准备工作（已导出的 POV 视频与已有转录默认自动跳过，支持 `--force` 强制重跑，或 `--skip-pov` / `--skip-asr` 单独执行）：
-1. **按项目独立 `config.json` 自动托管启动 Minecraft + Flashback Director MCP**（优先级：本项目 `config.json -> gameDir` > 按 `project.json -> mc_version` 自动匹配本机 HMCL 实例 > 全局模板兜底；自动备份原配置 → `lang:en_us` + 窗口化 → 启用 `flashback*` 模组 → 写入 `autoStart: true` → 直启并等待就绪；禁止要求用户手动开 HMCL 或点 `MCP: ON`）。
-2. **批量导出所有拥有独立录制包的玩家完整视角**至 `renders\pov_<mc_id>.mp4`：
-   - 逐个打开每位玩家的录制包，锁定该玩家实体与空间音频监听点；
-   - **开启全部玩家 HUD / 显式（`no_gui: false`），不篡改时间/天气**，最大限度还原真实游玩视角（同局无独立录制包的队友自动跳过 POV 导出）；
-   - 导出完毕自动把 `pov_video` 相对路径回写进 `project.json`。
-3. **全员分人语音提取 + 本地免费 `faster-whisper` 转录**：
-   - 自动挑选含语音轨的录制包，按说话人 UUID 无串音拆出单句切片；
-   - 自动将所有玩家（含无独立录制包的同局队友）的 **MC ID 与 `names` 列表全部称呼/别名** 注入 `faster-whisper` 的 **`hotwords` + `initial_prompt`** 双通道热词（跳过 36 位原始 hex UUID 串防幻觉）；
-   - 按时间顺序排列全部发言，输出带逐句编号（`u0001`、`u0002`...）的 `voice\transcript.json` 和人类/Agent 一眼通读的 **`voice\script.md`**，并自动关联到 `timeline.json`。
+音频看最后一组统计。无音轨、无采样或峰值为 `-inf` 要排查；样本数大于零且峰值、RMS 有限，只证明该段非静音。无法听音时报告“已测非静音，语音内容与同步未试听”，请用户试听，不凭音量猜内容。
 
----
+| 实测现象 | 处理 |
+| --- | --- |
+| 刚才明明在旁观，MP4 却不动、看见自己跑远或穿模 | 导出可能回退到玩家生成之前。重新确认 `T`，先设入点再 Spectate。在一份 457 tick 录像中 `T=2` 成功，`T=0` 失败；**不是所有包都从 2 开始** |
+| 镜头会转，但缺手部、快捷栏或血条 | 看是否误用了 `TRACK_ENTITY`。首尾两帧 HEAD 跟随也不是原生旁观。确认 Hotbar、No GUI 和录制时的 Record First Person；缺录的数据不能补造 |
+| 没看见分数 | 找到真实比赛时段，检查右侧计分板具体数值，不能用上方血条代替。若整包没有该信息，报告未能验证，不伪造 |
+| 时长对不上 | 原始视频秒数约为 `(总 tick − T) / 20`。确认起止点、帧率、速度轨；不要靠改文件名或随意拉伸过关 |
 
-## 2. 纵观全局：写剪辑大纲与分镜脚本
+### 验收后一次性导入
 
-在动手拼时间轴之前，必须完成全局理解：
-1. **通读 `voice\script.md`**：按时间顺序梳理整场录制的起承转合、笑点、冲突、关键操作以及**每一阶段的分队情况**。
-2. **按需快速扫一眼关键时刻画面**：可对预导出的 `renders\pov_<mc_id>.mp4` 使用 `mcut clip contact-sheet renders\pov_<mc_id>.mp4 -o cache\sheet_<mc_id>.png` 快速核对各时间点画面。
-3. **理清分队配色并写出剪辑大纲与脚本**：列出全片分段结构、每段主视角人选、需要补拍上帝视角的具体位置，以及每阶段用到的配色方案；**如有任何分队或配色不确定，直接向用户提问确认**，确认后再开始剪辑初版。
-
----
-
-## 3. 按需生成铭牌 & 拼装时间轴（POV 直接切片，仅自由视角回 Flashback）
-
-### 3A. 按需生成本次剪辑需要的玩家铭牌（生成一次，多镜复用）
-根据大纲里实际会出现哪些「玩家 × 配色」组合，显式调用 `mcut badge render` 生成一次（默认输出到 `badges\badge_<mc_id>_<HEX>.png`；同参数重复调用会自动命中缓存秒返，也支持 `-o` 指定自定义路径与 `--nickname` 临时改写展示名）：
 ```powershell
-mcut badge render --player "madderscientist" --color "#E53935"
-mcut badge render --player "Steve" --color "#1E88E5"
+# 例：四人三包，Lin 未录制。若他也有录像，验收后再追加对应 --spectate 参数。
+mcut prepare --require-spectate --spectate Steve=2 --spectate Alex=0 --spectate Kai=3 --voice-replay replays\Steve_match.zip
+mcut status
 ```
-命令会返回 `rel_output`（例如 `badges/badge_madderscientist_E53935.png`），直接拿去装配给对应镜头即可。
 
-### 3B. 玩家视角镜头（`view_type: "pov"`，直接切片并显式挂 `--badge`）
-无需再打开 Flashback，直接从 `renders\pov_<mc_id>.mp4` 切出目标时间段，并显式传入刚才生成的 `--badge`（省略 `--file` 会自动关联该玩家的 `pov_video`、默认 `replay_start_sec: 0.0`）：
+- `--spectate ID=T` 是**人工或 Agent 看过成片后的确认**，不是让 Director 点按钮。只传有独立录像的玩家。`--require-spectate` 阻止回退到近似机位。只有用户接受近似镜头时才用普通 `mcut prepare`，并标注 `head_track_v2` 或来源未知的 `legacy`。
+- 核对每路 `pov_exports.camera` 为 `spectate`，`has_pov`、`has_proxy` 都为真。MineCut 用首帧和静音补齐开头，例：`T=2` 补 0.1 秒。保留原始视频和 `.minecut.json`。高清 `renders\native_<ID>.mp4` 用于正片，`renders\proxy\` 全长 15 fps、最大 640×360 用于观察。不二次调用游戏拍代理。
+- `--voice-replay` 同时选主语音包和同步基准，优先全程、听得全的那份，晚录包会漏开局。有效转录看 `voice\script.md`、`voice\transcript.json`。只补转录用 `mcut prepare --skip-pov --voice-replay replays\Steve_match.zip`。若没有有效语音，查看 `asr.reason`，不要编造对话。
+- 无需继续用游戏就 `mcut mc stop`，还原临时模组、配置及 `options.txt`。测导出时再运行 `mcut prepare --require-spectate --skip-asr --no-auto-start-mc`，检查母版和代理 `skipped: true`，再报告。
+
+## 2. 同步后再找故事
+
+1. `mcut sync`。检查 `sync.json` 的 `reference` 和输出的 `unresolved`。无法自动匹配时在各自母版找同一动作，主包 61 秒、Alex 53 秒 → `mcut sync --offset Alex=8`。**晚开录为正**。用首尾两个事件复核；不猜零，漂移时分段校准。`sync --force` 会清除手动偏移。
+2. `mcut analyze`，结合剧本看 `events.json`。高分只表示候选，画面突变不一定有趣。可把 Director 高光整理成 `[{"tick":1260,"label":"跌落"}]` 并 `mcut analyze --highlights highlights.json --player Alex`。
+3. 用本局时间或实际 ID 看同步看板。打开返回的 PNG，核对 `rows[].file`。每行一个玩家，每列同一全局时刻；`NO FOOTAGE` 是未覆盖，不是黑屏。每行上限 12 帧、每图 120 格。`--hd` 从母版取帧，但仍缩成小格，细字另抽原尺寸帧。
+
 ```powershell
-mcut timeline add-shot --id shot_01 --view-type pov --pov-player "madderscientist" `
-  --in-sec 45.2 --out-sec 62.8 `
-  --badge "badges\badge_madderscientist_E53935.png" `
-  --note "红队阶段：老科视角开局挖铁"
+mcut inspect --at 01:03 --before 2 --after 2 --step 1
+mcut inspect --event E001
+mcut inspect --utterance u0023 --before 4 --after 3
+mcut inspect --from 01:02 --to 01:04 --step 0.25 --players Steve Alex --hd
 ```
 
-### 3C. 自由视角 / 上帝视角镜头（`view_type: "god"`，仅此步回到 Flashback）
-当大纲需要上帝视角展示团战全貌、建筑/地形或转场空镜时，才调用 `director_*` 工具：
-1. 若游戏尚未在线，运行 `mcut mc start`（确认 `fullscreen: false`）。
-2. 用 `director_open_replay` 打开包含该区块的录制包，新建独立 `Scene`（`director_manage_scene`）。
-3. 用 `director_scan_highlights` / `director_list_entities` 获取主体坐标，优先用 `director_create_shot`（`avoid_collisions: true`）或 `director_check_path` + `director_set_keyframes`（`HERMITE` / `EASE_IN_OUT`，FOV `38–55`）搭建平滑运镜。
-4. **严禁擅自修改 `overrideTimeOfDay` 篡改原始昼夜**；仅在矿洞/极暗夜晚确有必要时开启夜视效果以看清画面；注意用 `director_configure_entities(audio_source_entity=...)` 对齐空间音频。
-5. **强制三帧视觉自检**：在镜头首、中、尾调用 `director_screenshot(apply_keyframes: true)` 确认无穿墙遮挡后，用 `director_export_video`（传绝对路径 `<PROJECT_DIR>\renders\god_<shot_id>.mp4`、`wait: false` 并轮询 `director_status`）导出。
-6. 入轨时设 `--view-type god`（**不传 `--badge`**）并传入 `--start-tick` / `--end-tick` 以便该镜头期间的队友字幕精准重映射：
-   ```powershell
-   mcut timeline add-shot --id god_01 --file renders\god_01.mp4 --view-type god `
-     --start-tick 1260 --end-tick 1440 --transition fade --transition-duration 0.25 --note "高空环绕团战全貌"
-   ```
+先写简明大纲：目标时长、铺垫、关键动作、谁看得清、谁的反应值得留、各轮队伍和待拍全景。不要谁说话就切谁。保留反转前的原话和反应后的停顿；连续切换保持动作时间衔接，重放要提供新信息。分队与配色不明时集中向用户确认。默认无 BGM。
 
----
+## 3. 按需补拍上帝视角
 
-## 4. 逐句指定字幕颜色 → 合成预览 → 常驻审片持续迭代
+仅在空间关系不清或需要空镜时回到游戏。**先读[自由视角配方](references/camera-recipes.md)**，按其中的 HUD 参数、头顶名牌、音源和恢复步骤执行。局部 tick = `(全局秒 − 该包偏移秒) × 20`，**不要再扣 T**。例：Alex 偏移 +8，全局 63–66 秒对应本地 1100–1160 tick。首中尾预检后仍要检查实际 MP4。
 
-1. **按当前时间轴导出逐句字幕文件 `subtitles.json`**：
-   ```powershell
-   mcut timeline extract-subtitles -o subtitles.json --bind
-   ```
-   输出的 `subtitles.json` 包含已经重映射好成片起止时间（`start` / `end`）、说话人身份（`mc_id` / `nickname`）以及所属镜头（`shot_id` / `pov_player`）的每一句台词：
-   ```json
-   {
-     "subtitles": [
-       {"id": "s0001", "source_id": "u0003", "shot_id": "shot_01", "pov_player": "madderscientist", "start": 1.2, "end": 3.4, "mc_id": "madderscientist", "nickname": "蔽夏", "speaker": "madderscientist", "text": "前面有红队！", "color": ""},
-       {"id": "s0002", "source_id": "u0004", "shot_id": "shot_01", "pov_player": "madderscientist", "start": 3.6, "end": 5.1, "mc_id": "Steve", "nickname": "阿史", "speaker": "Steve", "text": "我绕后包他！", "color": ""}
-     ]
-   }
-   ```
-2. **由 Agent 为每一句话单独填入 `color`（并顺手校对错别字）**：
-   编辑 `subtitles.json`，逐句填入颜色（如红队 `"#E53935"`、蓝队 `"#1E88E5"`、旁观/特殊强调色等；未填颜色的句子默认白色 `#FFFFFF`）。
-3. **单遍合成成片（叠加显式装配的铭牌 + 烧录逐句彩色字幕）**：
-   内置单镜归一化缓存 `cache/norm/`，局部改镜只重编码变动镜头：
-   ```powershell
-   mcut timeline render --subtitles subtitles.json -o outputs\preview_v1.mp4
-   ```
-   （可先用 `mcut clip contact-sheet outputs\preview_v1.mp4 -o cache\preview_sheet.png` 做一遍 Agent 自身快速视觉检查。）
-4. **推送成片到常驻审片室并阻塞等待反馈**（自动读取 `timeline.json` 在网页播放器下方渲染可点击镜头轨；若浏览器标签页已打开则自动热刷新，若被关闭则自动重新打开；默认清空上一轮旧批注）：
-   ```powershell
-   mcut studio review --video outputs\preview_v1.mp4 --title "v1 初版" --wait --timeout 1800
-   ```
-   - 用户点击 **「提交批注，让 Agent 修改」**（`decision: "revise"`）或 **「满意通过」**（`decision: "approve"`）后立刻唤醒 Agent：
-     - `revise`：按 `annotations` 的 `shot_id` / `[start_sec, end_sec]` 精准修改（改切片区间、换人、按需补生成新色铭牌并 `--badge` 替换、或补拍上帝视角）→ 若有时间轴变动，重跑 `mcut timeline extract-subtitles -o subtitles.json`（自动保留之前已填好的逐句 `color` 与校对文本，只需为新切入的句子补色）→ 渲染 `outputs\preview_v2.mp4` → 再次 `mcut studio review ... --wait` 自动刷新浏览器。
-     - `approve`：输出定稿 `outputs\final.mp4`，执行 `mcut mc stop` 关闭托管游戏并还原用户的中文与禁用模组环境，按需 `mcut studio stop`，汇报成品路径。
-   - 若等待超时（退出码 `3`），可随时执行 `mcut studio wait --timeout 1800` 继续等待。
+## 4. 分镜是编辑源
 
----
+在项目根目录写 `edit.yaml`，用稳定的场景和镜头 ID。下面只依赖两路已同步且覆盖 60–66 秒的母版，不要求现成台词或自由镜头。
 
-## 5. 独立工具与错误退出码速查
+```yaml
+title: 谁先按下按钮
+palette: {red: "#E53935", blue: "#1E88E5"}
+phases:
+  r1:
+    teams: {red: [Steve], blue: [Alex]}
+  r2:
+    colors: {Steve: "#1E88E5", Alex: "#E53935"}
+scenes:
+  - id: button
+    phase: r1
+    audio: Steve
+    shots:
+      - {id: setup, pov: Steve, from: 60, to: 63}
+      - {id: reaction, pov: Alex, from: 63, to: 66, note: 保留反应}
+```
 
-- 环境体检 / 生效配置与 HMCL 实例扫描 / 项目状态：`mcut doctor` / `mcut status`
-- 一键准备（全员 POV 导出 + 按时序 ASR）：`mcut prepare`（支持 `--skip-pov` / `--skip-asr` / `--force`）
-- 按需生成铭牌（带缓存复用）：`mcut badge render --player "<玩家>" --color "#HEX"`（可选 `-o` / `--nickname` / `--style` / `--force`）
-- 逐句字幕导出与渲染：`mcut timeline extract-subtitles -o subtitles.json --bind` / `mcut timeline render --subtitles subtitles.json -o outputs\preview.mp4`
-- 单独语音工具：`mcut voice inspect` / `mcut voice extract` / `mcut voice transcribe` / `mcut voice ass` / `mcut voice pipeline`
-- 媒体探测与抽帧拼图：`mcut clip probe <video.mp4>` / `mcut clip contact-sheet <video.mp4> -o cache\sheet.png`
-- 游戏托管启停：`mcut mc start` / `mcut mc status` / `mcut mc stop`
-- 统一退出码：`0` 成功，`1` 一般错误（stderr 为 JSON `{ok:false, error, hint}`），`2` 参数错误，`3` 等待超时，`4` 用户取消。
+- `from/to` 写**主包时间**：秒、`"01:03"`、真实台词 `u0023.start-1` / `u0023.end+2`。切换 `phase` 可覆盖队色。`pov` 自动取母版并加铭牌；已有全景可把第二镜换成 `{id: wide, file: renders/god_wide.mp4, from: 63, to: 66}`，文件第 0 秒就是全局 63 秒。
+- `file` 总从文件第 0 秒读取。若要裁掉 `wide` 开头 0.5 秒，先精确裁出新文件或从 1110 tick 重导，改文件名并把全局 `from` 改成 63.5；只改 `from` 不会跳过文件开头。后期变速用单镜 `speed: 0.8`，避免在游戏里重复变速。
+- `audio: pov` 默认用画面自带原声。全片、场景或单镜可指定同一玩家连续原声，先确认他能听见相关对话。上例若用自由镜头原声，须在 `wide` 明写 `audio: pov` 覆盖场景的 `audio: Steve`。替换的是整条声音，不是分离人声，不重复叠加语音。
+- 按**说话人**的阶段颜色上字幕。顶层 `subtitle_overrides: {u0023: {text: "这里很安全！"}}` 校对全文，单镜同名字段只影响本次，支持 `color`、`hidden: true`。重转录后核对台词 ID。
+- `mcut timeline build edit.yaml` → `mcut timeline check`。检查 `missing_color_count`、所有错误、句中切断、时间倒退和重叠警告。非空手工时间轴先备份确认，勿擅自 `--replace`。
 
+## 5. 自检、审片、交付
+
+```powershell
+mcut preview --shot reaction --context 2 -o outputs\cut_v1.mp4
+mcut inspect --shot reaction --cut-points --video outputs\cut_v1.mp4
+mcut preview -o outputs\preview_v1.mp4
+mcut studio review --video outputs\preview_v1.mp4 --title "v1 粗剪" --wait --timeout 1800
+```
+
+1. 打开切点图并看实际成片，核对铭牌、字幕、名牌、分数、音画同步。`preview --scene button` 或 `preview --from 00:02 --to 00:05` 用于局部复查，后者是**成片时间**。局部预览不支持 BGM 或外部 ASS。
+2. `studio review` 自动启动或复用服务，打开或刷新网页；另一终端 `mcut studio status` 可查 `url`。超时码 3 用 `mcut studio wait --timeout 1800` 继续等。每版用新文件名并保留旧视频和 `.mp4.review.json`；下一版会自动查找上轮提交供比较。
+   - 项目根目录 `review_feedback.json` 先看 `decision`、`preview_id`、`overall_note`，再看 `annotations[]` 的 `shot_id`、`action`、`comment`。`start_sec/end_sec` 是该版视频区间，不是原素材时间。无镜头 ID 时对照该版 `shots` 的 `out_start/out_end`。
+   - `revise` 时，例如 `{"action":"subtitle","shot_id":"reaction","source_id":"u0023","text":"我按了！"}`，在该镜写 `subtitle_overrides: {u0023: {text: "我按了！"}}`；空文本删除用 `hidden: true`。说话人或时间戳错误需核实转录，不用覆盖字段修改。重新 build、check、预览，推送 v2。
+3. 旧手工项目可用 `timeline switch-pov`、`trim`、`split`、`move`、`duplicate`；直接修改不回写分镜，再 build 会覆盖。底层 `add-shot` / `replace-shot` 后用 `mcut timeline extract-subtitles -o subtitles.json --bind` 重映射字幕。
+4. **仅通过后** `mcut timeline render -o outputs\final.mp4` 从母版正式渲染。`mcut clip probe outputs\final.mp4` 检查规格，抽帧、听音核实。不要把代理改名交付。按需 `mcut studio stop`，确认本次托管的游戏已关闭，报告成片和验证结果。

@@ -4,10 +4,9 @@ Single persistent mode: keeps one local tab alive across Idle <-> Review rounds.
 Static React/TS SPA is compiled from `web/` into `minecut/static/`.
 """
 
-from __future__ import annotations
-
 import argparse
 import datetime
+import hashlib
 import json
 import mimetypes
 import os
@@ -18,22 +17,20 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psutil
-import requests
-import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 
 from . import project, video
 from .config import (
-    EXIT_ERROR,
     EXIT_OK,
     EXIT_TIMEOUT,
     MineCutError,
 )
+from .voice import load_subtitle_entries
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 
 def _resolve_project_dir(raw: str) -> Path:
@@ -67,6 +64,116 @@ def _is_path_within(candidate: Path, allowed_dirs: list[Path]) -> bool:
     return False
 
 
+def _preview_id(path: Path) -> str:
+    # Distinguish in-place re-renders without hashing a multi-GB video for each range request.
+    stat = path.stat()
+    key = f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"
+    return hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
+def _read_object(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _review_snapshot(vp: Path, timeline: Path) -> dict[str, Any]:
+    manifest = _read_object(Path(f"{vp}.review.json"))
+    if isinstance(manifest.get("shots"), list) and all(
+        isinstance(s, dict) and {"id", "out_start", "out_end", "duration"} <= s.keys()
+        for s in manifest["shots"]
+    ):
+        shots = manifest["shots"]
+        lines = manifest["subtitles"] if isinstance(manifest.get("subtitles"), list) else []
+    else:
+        manifest = {}
+        try:
+            shots = video.compute_timeline_segments(timeline)
+        except Exception:
+            shots = []
+        sub_path = timeline.parent / (_read_object(timeline).get("subtitles") or "subtitles.json")
+        try:
+            lines = load_subtitle_entries(sub_path) if sub_path.suffix.lower() == ".json" else []
+        except (OSError, ValueError):
+            lines = []
+    subtitles = []
+    for i, line in enumerate(lines):
+        if not isinstance(line, dict) or not isinstance(line.get("text"), str):
+            continue
+        try:
+            start, end = float(line["start"]), float(line["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not 0 <= start < end < float("inf"):
+            continue
+        item = {k: line[k] for k in ("source_id", "shot_id", "text", "mc_id",
+                                      "nickname", "speaker", "color") if k in line}
+        item.update(id=str(line.get("id") or f"line_{i}"), start=start, end=end)
+        if not item.get("shot_id"):
+            item["shot_id"] = next((s["id"] for s in reversed(shots)
+                                    if s["out_start"] <= start < s["out_end"]), "")
+        subtitles.append(item)
+    return {
+        "shots": shots, "subtitles": subtitles,
+        "draft": manifest.get("draft", False), "timeline_start": manifest.get("timeline_start", 0),
+    }
+
+
+def _shot_keys(shots: list[dict[str, Any]], subtitles: list[dict[str, Any]]) -> dict[str, Any]:
+    # Compare local timing, not output offsets: trimming one shot shifts all later shots.
+    starts = {shot["id"]: shot["out_start"] for shot in shots}
+    keys: dict[str, Any] = {}
+    for shot in shots:
+        keys[shot["id"]] = [
+            shot.get(k) for k in ("signature", "file", "in_sec", "speed", "source_start",
+                                  "duration", "view_type", "pov_player", "overlap_prev")
+        ]
+    for line in subtitles:
+        sid = line.get("shot_id")
+        if sid in keys:
+            keys[sid].append((line.get("text"), line.get("mc_id"), line.get("color"),
+                              round(line["start"] - starts[sid], 3),
+                              round(line["end"] - starts[sid], 3)))
+    return keys
+
+
+def _comparison(current: dict[str, Any], previous: dict[str, Any], project_dir: Path) -> dict[str, Any]:
+    if not previous.get("shots") or previous.get("preview_id") == current["preview_id"]:
+        return {}
+    old = _shot_keys(previous["shots"], previous.get("subtitles", []))
+    new = _shot_keys(current["shots"], current["subtitles"])
+    # Compare the order of retained shots so an insertion doesn't flag all following shots.
+    retained_old = [sid for sid in old if sid in new]
+    retained_new = [sid for sid in new if sid in old]
+    moved = {sid for i, sid in enumerate(retained_new) if retained_old[i] != sid}
+    # For deletions, let the reviewer check the new cut at the next surviving shot.
+    cuts = set()
+    removed_before = False
+    for sid in old:
+        if sid not in new:
+            removed_before = True
+        elif removed_before:
+            cuts.add(sid)
+            removed_before = False
+    if removed_before and new:
+        cuts.add(next(reversed(new)))
+    changed = [sid for sid in new if old.get(sid) != new[sid] or sid in moved or sid in cuts]
+    path = Path(previous.get("video_path") or "")
+    available = (
+        _is_path_within(path, [project_dir]) and path.is_file()
+        and path.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"}
+        and _preview_id(path) == previous.get("preview_id")
+    )
+    removed = [sid for sid in old if sid not in new]
+    return {
+        "video_filename": path.name, "available": available,
+        "changed_ids": changed, "removed_count": len(removed), "removed_ids": removed,
+        "shots": [{k: shot[k] for k in ("id", "out_start", "out_end")} for shot in previous["shots"]],
+    }
+
+
 class StudioState:
     """Thread-safe state container for the persistent Studio server."""
 
@@ -82,6 +189,10 @@ class StudioState:
         self.output_path: str = ""
         self.project_dir: str = ""
         self.video_path: str = ""
+        self.previous_path: str = ""
+        self.previous_id: str = ""
+        self.snapshot: list[dict[str, Any]] = []
+        self.etag = secrets.token_hex(12)
         self.submission_seq: int = 0
         self.last_consumed_seq: int = 0
         self.last_submission: dict[str, Any] | None = None
@@ -122,6 +233,22 @@ class StudioState:
             # Mark any prior submission as consumed so wait() never reads stale data
             self.last_consumed_seq = self.submission_seq
             self.data = data if data is not None else {}
+            self.etag = secrets.token_hex(12)
+            self.previous_path = self.data.get("_previous_path", "")
+            self.previous_id = self.data.get("_previous_id", "")
+            self.snapshot = self.data.get("shots", [])
+            if mode == "review":
+                self.data = {
+                    **{k: v for k, v in self.data.items()
+                       if k not in {"_previous_path", "_previous_id", "project_dir", "video_path"}},
+                    "shots": [
+                        {k: shot[k] for k in ("id", "label", "view_type", "pov_player", "note",
+                                              "out_start", "out_end", "duration", "overlap_prev") if k in shot}
+                        for shot in self.snapshot
+                    ],
+                    "players": [{k: p[k] for k in ("mc_id", "names", "uuid") if k in p}
+                                for p in self.data.get("players", [])],
+                }
             self.output_path = output_path
             if project_dir:
                 self.project_dir = project_dir
@@ -139,33 +266,49 @@ class StudioState:
             }
 
     def record_submission(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from fastapi import HTTPException
+
         with self.lock:
             if self.mode != "review":
                 raise HTTPException(status_code=409, detail="当前无待提交审片任务")
+            preview_id = self.data.get("preview_id")
+            if (payload.get("revision", self.revision) != self.revision
+                    or payload.get("preview_id", preview_id) != preview_id):
+                raise HTTPException(status_code=409, detail="审片版本已更新，请在新版中提交。")
+            if preview_id and not self.video_matches(self.video_path, preview_id):
+                raise HTTPException(status_code=409, detail="预览已被替换，请等待重新推送。")
             submit_mode = self.mode
             submit_rev = self.revision
             out_path_str = self.output_path
 
-        decision = payload.get("decision", "revise")
-        result = {
-            "decision": decision,
-            "video_path": self.video_path,
-            "revision": submit_rev,
-            "submitted_at": _now_iso(),
-            "overall_note": payload.get("overall_note", ""),
-            "annotations": payload.get("annotations", []),
-        }
-        if out_path_str:
-            out_p = Path(out_path_str)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        idle_msg = (
-            "你已确认通过！Agent 正在收尾并输出最终成片..."
-            if decision == "approve"
-            else f"已收到 {len(result['annotations'])} 条修改批注，Agent 正在按意见重新剪辑..."
-        )
+            decision = payload.get("decision", "revise")
+            result = {
+                "decision": decision,
+                "video_path": self.video_path,
+                "preview_id": preview_id,
+                "shots": self.snapshot,
+                "subtitles": self.data.get("subtitles", []),
+                "draft": self.data.get("draft", False),
+                "timeline_start": self.data.get("timeline_start", 0),
+                "revision": submit_rev,
+                "submitted_at": _now_iso(),
+                "overall_note": payload.get("overall_note", ""),
+                "annotations": payload.get("annotations", []),
+            }
+            if out_path_str:
+                paths = [Path(out_path_str)]
+                if self.project_dir and preview_id:
+                    paths.append(Path(self.project_dir) / "cache" / "studio" / f"{preview_id}.json")
+                content = json.dumps(result, ensure_ascii=False, indent=2)
+                for out_p in paths:
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    out_p.write_text(content, encoding="utf-8")
+            idle_msg = (
+                "你已确认通过！Agent 正在收尾并输出最终成片..."
+                if decision == "approve"
+                else f"已收到 {len(result['annotations'])} 条修改批注，Agent 正在按意见重新剪辑..."
+            )
 
-        with self.lock:
             self.submission_seq += 1
             submission = {
                 "seq": self.submission_seq,
@@ -178,10 +321,18 @@ class StudioState:
             self.last_submission = submission
             self.mode = "idle"
             self.revision += 1
+            self.etag = secrets.token_hex(12)
             self.message = idle_msg
             self.updated_at = _now_iso()
             self.cond.notify_all()
             return submission
+
+    @staticmethod
+    def video_matches(path: str, preview_id: str) -> bool:
+        try:
+            return _preview_id(Path(path)) == preview_id
+        except OSError:
+            return False
 
     def wait_for_feedback(
         self, expected_revision: int | None = None, timeout: float = 1800.0
@@ -209,7 +360,12 @@ def create_app(
     state: StudioState,
     port: int,
     server_ref: dict[str, Any] | None = None,
-) -> FastAPI:
+) -> "FastAPI":
+    # Keep the server stack off the CLI startup path. FastAPI needs concrete route annotations.
+    from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+
     app = FastAPI(title="MineCut Studio", docs_url=None, redoc_url=None)
     allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
 
@@ -235,18 +391,28 @@ def create_app(
             }
 
     @app.get("/api/state")
-    def api_state() -> dict[str, Any]:
+    def api_state(request: Request, response: Response) -> Any:
         state.touch_client()
-        return state.public_state()
+        with state.lock:
+            etag = f'"{state.etag}"'
+            if request.headers.get("if-none-match") == etag:
+                return Response(status_code=304)
+            response.headers["ETag"] = etag
+            return state.public_state()
 
     @app.get("/video")
-    def serve_video() -> FileResponse:
+    def serve_video(rev: int | None = None, previous: bool = False) -> FileResponse:
         with state.lock:
-            vp = state.video_path
+            if rev is not None and rev != state.revision:
+                raise HTTPException(status_code=409, detail="审片版本已更新")
+            vp = state.previous_path if previous else state.video_path
+            preview_id = state.previous_id if previous else state.data.get("preview_id")
+            if preview_id and not state.video_matches(vp, preview_id):
+                raise HTTPException(status_code=409, detail="预览已被替换")
         if not vp or not Path(vp).is_file():
             raise HTTPException(status_code=404, detail="Video not found")
         mime, _ = mimetypes.guess_type(vp)
-        return FileResponse(vp, media_type=mime or "video/mp4")
+        return FileResponse(vp, media_type=mime or "video/mp4", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/avatar-file")
     def serve_avatar(path: str = Query(..., min_length=1)) -> FileResponse:
@@ -265,7 +431,15 @@ def create_app(
     @app.post("/api/submit", dependencies=[Depends(verify_origin)])
     async def api_submit(request: Request) -> dict[str, Any]:
         body = await request.json()
-        return state.record_submission(body)
+        submission = state.record_submission(body)
+        result = submission["payload"]
+        return {
+            **submission, "output_path": Path(submission["output_path"]).name,
+            "payload": {
+                **{k: v for k, v in result.items() if k not in {"shots", "subtitles"}},
+                "video_path": Path(result["video_path"]).name,
+            },
+        }
 
     @app.post("/api/control/push", dependencies=[Depends(verify_token)])
     async def api_control_push(request: Request) -> dict[str, Any]:
@@ -331,6 +505,8 @@ def _write_server_info(info: dict[str, Any]) -> None:
 
 
 def probe_studio_server(port: int | None = None) -> dict[str, Any] | None:
+    import requests
+
     info = _read_server_info()
     target_port = port or (info.get("port") if info else DEFAULT_PORT)
     token = (info or {}).get("token", "")
@@ -421,6 +597,8 @@ def _control_request(
     params: dict[str, Any] | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
+    import requests
+
     headers = {"X-MineCut-Token": server_info["token"]}
     url = f"{server_info['url']}{endpoint}"
     r = requests.request(
@@ -441,6 +619,8 @@ def _control_request(
 # ============================================================================
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
     token = args.token or secrets.token_urlsafe(24)
     state = StudioState(control_token=token)
     server_ref: dict[str, Any] = {}
@@ -515,39 +695,45 @@ def cmd_review(args: argparse.Namespace) -> int:
         else (proj_dir / "review_feedback.json").resolve()
     )
 
-    # Load timeline shot layout for clickable shot track in Review UI
     tl_path = (
         Path(args.timeline).resolve()
         if args.timeline
         else (proj_dir / "timeline.json").resolve()
     )
-    shots: list[dict[str, Any]] = []
-    if tl_path.is_file():
-        try:
-            shots = video.compute_timeline_segments(tl_path)
-        except Exception:
-            shots = []
-
-    existing_anns: list[dict[str, Any]] = []
-    overall_note = ""
-    if args.keep_annotations and out_path.is_file():
-        try:
-            prev = json.loads(out_path.read_text(encoding="utf-8"))
-            existing_anns = prev.get("annotations", [])
-            overall_note = prev.get("overall_note", "")
-        except Exception:
-            pass
+    preview_id = _preview_id(vp)
+    snapshot = _review_snapshot(vp, tl_path)
+    prev = _read_object(out_path)
+    archive = proj_dir / "cache" / "studio"
+    kept = {}
+    if args.keep_annotations:
+        if prev.get("preview_id") == preview_id or (
+            prev and not prev.get("preview_id") and Path(prev.get("video_path") or vp) == vp
+        ):
+            kept = prev
+        else:
+            kept = _read_object(archive / f"{preview_id}.json")
+    if not prev.get("shots") or prev.get("preview_id") == preview_id:
+        # A distinct --output per round should still offer comparison with the last review.
+        candidates = (p for p in archive.glob("*.json") if p.stem != preview_id)
+        latest = max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
+        if latest:
+            prev = _read_object(latest)
 
     review_data = {
-        "project_dir": str(proj_dir),
         "title": args.title or f"审片：{vp.name}",
-        "video_path": str(vp),
         "video_filename": vp.name,
+        "preview_id": preview_id,
         "players": existing_proj.get("players", []),
-        "shots": shots,
-        "existing_annotations": existing_anns,
-        "overall_note": overall_note,
+        **snapshot,
+        "existing_annotations": kept.get("annotations", []),
+        "overall_note": kept.get("overall_note", ""),
     }
+    comparison = _comparison(review_data, prev, proj_dir)
+    if comparison:
+        review_data["comparison"] = comparison
+        if comparison["available"]:
+            review_data["_previous_path"] = prev["video_path"]
+            review_data["_previous_id"] = prev["preview_id"]
 
     srv = ensure_studio_running(port=args.port, open_browser=False)
     pushed = _control_request(
@@ -572,7 +758,10 @@ def cmd_review(args: argparse.Namespace) -> int:
             "mode": "review",
             "url": srv["url"],
             "revision": pushed["revision"],
-            "shots_count": len(shots),
+            "preview_id": preview_id,
+            "shots_count": len(snapshot["shots"]),
+            "subtitles_count": len(snapshot["subtitles"]),
+            "changed_ids": comparison.get("changed_ids"),
         }, ensure_ascii=False, indent=2))
         return EXIT_OK
 
@@ -599,14 +788,14 @@ def cmd_wait(args: argparse.Namespace) -> int:
     return EXIT_OK if res.get("status") == "submitted" else EXIT_TIMEOUT
 
 
-def register_subcommands(sp: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def register_subcommands(sp: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     p_rev = sp.add_parser("review", help="推送视频预览与时间轴审片页到 Studio")
     p_rev.add_argument("--project", default="", help="剪辑项目目录（默认当前目录）")
     p_rev.add_argument("--video", required=True, help="待审核的视频路径")
     p_rev.add_argument("--timeline", default="", help="timeline.json 路径（默认读取项目根目录）")
     p_rev.add_argument("--output", default="", help="批注保存路径（默认 review_feedback.json）")
     p_rev.add_argument("--title", default="")
-    p_rev.add_argument("--keep-annotations", action="store_true", help="保留上一轮旧批注（默认清空）")
+    p_rev.add_argument("--keep-annotations", action="store_true", help="保留该版本上次批注（默认清空）")
     p_rev.add_argument("--port", type=int, default=DEFAULT_PORT)
     p_rev.add_argument("--wait", action="store_true", help="阻塞等待用户在网页提交")
     p_rev.add_argument("--timeout", type=float, default=1800.0)

@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__, badges, config, launcher, prepare, project, studio, video, voice
+from . import __version__, badges, config, edit, launcher, prepare, project, rushes, studio, video, voice
 from .config import (
     EXIT_ERROR,
     EXIT_OK,
@@ -200,6 +200,8 @@ def build_parser() -> argparse.ArgumentParser:
     # 顶层高频项目命令
     project.register_top_level_subcommands(sub)
     prepare.register_prepare_subcommand(sub)
+    rushes.register(sub)
+    video.register_preview(sub)
 
     p_doc = sub.add_parser("doctor", help="环境体检、生效配置查看与本机 HMCL 实例扫描（FFmpeg / ASR / 配置 / MC 预检 / MCP）")
     p_doc.add_argument("project_dir", nargs="?", default=".", help="项目目录（默认当前目录，优先检查项目内 config.json）")
@@ -225,7 +227,9 @@ def build_parser() -> argparse.ArgumentParser:
     badges.register_subcommands(p_badge.add_subparsers(dest="badge_cmd", required=True))
 
     p_tl = sub.add_parser("timeline", help="声明式 timeline.json 时间轴编辑与合成渲染")
-    video.register_timeline_subcommands(p_tl.add_subparsers(dest="timeline_cmd", required=True))
+    timeline = p_tl.add_subparsers(dest="timeline_cmd", required=True)
+    video.register_timeline_subcommands(timeline)
+    edit.register(timeline)
 
     p_clip = sub.add_parser("clip", help="原子媒体探测与视觉检查工具（probe / contact-sheet）")
     video.register_clip_subcommands(p_clip.add_subparsers(dest="clip_cmd", required=True))

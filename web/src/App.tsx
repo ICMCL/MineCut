@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Clapperboard, Radio } from "lucide-react";
 import type { ReviewData, StudioStateResponse } from "./types";
 import { IdleView } from "./components/IdleView";
@@ -7,18 +7,33 @@ import { ReviewView } from "./components/ReviewView";
 export function App() {
   const [state, setState] = useState<StudioStateResponse | null>(null);
   const [connected, setConnected] = useState<boolean>(true);
+  const etag = useRef("");
+  const request = useRef(0);
 
   const fetchState = useCallback(async () => {
+    const id = ++request.current;
     try {
-      const res = await fetch("/api/state", { cache: "no-store" });
+      const res = await fetch("/api/state", {
+        cache: "no-store",
+        headers: etag.current ? { "If-None-Match": etag.current } : {},
+      });
+      if (id !== request.current) return;
+      if (res.status === 304) {
+        setConnected(true);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const next: StudioStateResponse = await res.json();
+      if (id !== request.current) return;
+      etag.current = res.headers.get("ETag") || "";
       setConnected(true);
       setState((prev) => {
         if (
           prev &&
           prev.mode === next.mode &&
           prev.revision === next.revision &&
+          prev.data.preview_id === next.data.preview_id &&
+          prev.updated_at === next.updated_at &&
           prev.message === next.message &&
           prev.submission_seq === next.submission_seq
         ) {
@@ -27,14 +42,22 @@ export function App() {
         return next;
       });
     } catch {
-      setConnected(false);
+      if (id === request.current) setConnected(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchState();
-    const timer = window.setInterval(fetchState, 1200);
-    return () => window.clearInterval(timer);
+    let stopped = false;
+    let timer: number;
+    async function poll() {
+      await fetchState();
+      if (!stopped) timer = window.setTimeout(poll, 1200);
+    }
+    void poll();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
   }, [fetchState]);
 
   const modeBadge = state?.mode === "review" ? "审片批注" : "等待中";
@@ -73,6 +96,7 @@ export function App() {
           />
         ) : (
           <ReviewView
+            key={`${state.revision}-${state.data.preview_id}-${state.updated_at}`}
             data={state.data as ReviewData}
             revision={state.revision}
             onSubmitted={fetchState}
