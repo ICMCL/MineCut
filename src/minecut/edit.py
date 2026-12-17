@@ -49,6 +49,8 @@ def _badge(root: Path, name: str, color: str) -> str:
 
 def switch(root: Path, shot: dict[str, Any], name: str, badge: str | None = None,
            sync: dict[str, float | None] | None = None) -> None:
+    if shot.get("view_type") == "animation" and shot.get("replay_start_sec") is None:
+        raise MineCutError(f"{shot['id']}: 独立动画缺少回放时间，请先在分镜中指定 from 和 to")
     player, _ = video._find_player_in_project(root, name)
     if not player:
         raise MineCutError(f"玩家不存在: {name}")
@@ -113,8 +115,21 @@ def cmd_build(args: argparse.Namespace) -> None:
             raise MineCutError(f"字幕覆盖找不到原始台词: {sid}")
     for scene in plan["scenes"]:
         for spec in scene["shots"]:
-            start = rushes.seconds(spec["from"], lines)
-            end = rushes.seconds(spec["to"], lines)
+            sources = [kind for kind in ("pov", "file", "animation") if spec.get(kind)]
+            if len(sources) != 1:
+                raise MineCutError(f"{spec['id']}: 请指定 pov、file、animation 中的一种")
+            kind = sources[0]
+            standalone = kind == "animation" and "from" not in spec and "to" not in spec
+            if standalone:
+                if spec.get("audio") and spec["audio"] != "pov":
+                    raise MineCutError(f"{spec['id']}: 使用玩家原声时请指定 from 和 to")
+                start = 0
+                end = video.probe_media(root / spec["animation"], project_dir=root)["duration_sec"]
+            else:
+                if "from" not in spec or "to" not in spec:
+                    raise MineCutError(f"{spec['id']}: 请同时指定 from 和 to")
+                start = rushes.seconds(spec["from"], lines)
+                end = rushes.seconds(spec["to"], lines)
             colors = _colors(plan, spec.get("phase", scene.get("phase", "")))
             shot = {
                 "id": spec["id"], "scene": scene["id"], "note": spec.get("note", ""),
@@ -123,18 +138,17 @@ def cmd_build(args: argparse.Namespace) -> None:
                 "transition_duration": float(spec.get("transition_duration", 0.3)),
                 "colors": colors, "subtitle_overrides": spec.get("subtitle_overrides", {}),
             }
-            if bool(spec.get("pov")) == bool(spec.get("file")):
-                raise MineCutError(f"{shot['id']}: 必须指定 pov 或自由视角 file，不能同时指定")
-            if spec.get("pov"):
+            if kind == "pov":
                 name = spec["pov"]
                 if name not in colors:
                     raise MineCutError(f"{shot['id']}: 未指定 {name} 本阶段颜色")
                 switch(root, shot, name, sync=sync)
             else:
-                shot.update(file=spec["file"], view_type="god", pov_player="", badge="",
-                            in_sec=0, out_sec=round(end - start, 6), replay_start_sec=start)
+                shot.update(file=spec[kind], view_type="god" if kind == "file" else "animation",
+                            pov_player="", badge="", in_sec=0, out_sec=round(end - start, 6),
+                            replay_start_sec=None if standalone else start)
             audio = spec.get("audio", scene.get("audio", plan.get("audio")))
-            if audio and audio != "pov":
+            if not standalone and audio and audio != "pov":
                 shot.update(audio_player=audio, audio_file=_master(root, audio),
                             audio_offset_sec=rushes.offset_for(sync, audio))
             shots.append(shot)
@@ -211,6 +225,8 @@ def check(
                     warnings.append(f"{sid}: 缺少 POV 铭牌")
             if shot.get("badge") and not (root / shot["badge"]).is_file():
                 errors.append(f"{sid}: 找不到铭牌")
+            if shot.get("view_type") == "animation" and shot.get("replay_start_sec") is None:
+                continue
             start = source_start(shot)
             end = start + last - first
             if shot.get("audio_file"):

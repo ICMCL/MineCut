@@ -108,6 +108,7 @@ def default_config_template() -> dict[str, Any]:
         "windowHeight": 720,
         "ffmpegPath": "ffmpeg",
         "ffprobePath": "ffprobe",
+        "blenderPath": "",
         "asr": {
             "backend": "faster-whisper",
             "model": "small",

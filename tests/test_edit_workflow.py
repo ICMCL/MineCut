@@ -16,6 +16,57 @@ from test_minecut import _make_synthetic_replay_zip, _mcut_json
 
 
 class TestEditWorkflow(unittest.TestCase):
+    def test_animation_inputs_and_joint_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config.save_json(root / "project.json", {"players": [{"mc_id": "Host"}]})
+            (root / "skins").mkdir()
+            Image.new("RGBA", (64, 64), "cyan").save(root / "skins/Host.png")
+            init = _mcut_json(root, "anim", "init", "hi", "--player", "Host", "--slim")
+            self.assertEqual(init["skin"], "skins/Host.png")
+            spec = Path(init["source"])
+            scene = rushes.read_json(spec)
+            scene["blocks"] = [dict(name="flag", parent="hero.arm_l", size=[4, 1, 3], color="#EE3366")]
+            scene["tracks"] = {"flag": [dict(at=0, rotation=[0, 0, 30])]}
+            config.save_json(spec, scene)
+            self.assertEqual(_mcut_json(root, "anim", "check", "hi")["blocks"], 1)
+            _mcut_json(root, "anim", "init", "hi", exit_code=1)
+            self.assertEqual(rushes.read_json(spec), scene)
+            scene["blocks"][0]["parent"] = "hero.typo"
+            config.save_json(spec, scene)
+            error = _mcut_json(root, "anim", "check", "hi", exit_code=1)
+            self.assertIn("flag.parent", error["error"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_animation_intro_and_replay_cutaway_use_different_clocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video.run_cmd(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=320x180:r=30:d=1",
+                           "-an", "-c:v", "libx264", str(root / "anim.mp4")], capture=True)
+            config.save_json(root / "timeline.json", video.default_timeline_data(
+                width=320, height=180, fps=30, transcript="tr.json"))
+            config.save_json(root / "tr.json", {"utterances": [
+                dict(id="u0001", speaker="A", start=0, end=.6, text="opening"),
+                dict(id="u0002", speaker="A", start=5.2, end=5.8, text="reaction"),
+            ]})
+            (root / "edit.yaml").write_text("""
+audio: A
+scenes:
+  - id: test
+    shots:
+      - {id: intro, animation: anim.mp4}
+      - {id: insert, animation: anim.mp4, from: 5, to: 6, audio: pov}
+""", encoding="utf-8")
+            self.assertEqual(_mcut_json(root, "timeline", "build")["subtitle_count"], 1)
+            self.assertEqual(_mcut_json(root, "timeline", "check")["duration_sec"], 2)
+            lines = rushes.read_json(root / "subtitles.json")["subtitles"]
+            self.assertEqual((lines[0]["shot_id"], lines[0]["start"]), ("insert", 1.2))
+            result = _mcut_json(root, "preview", "--shot", "intro", "--context", "0")
+            self.assertEqual(result["layout"][0]["view_type"], "animation")
+            self.assertIsNone(result["layout"][0]["source_start"])
+            error = _mcut_json(root, "timeline", "switch-pov", "--id", "intro", "--player", "A", exit_code=1)
+            self.assertIn("独立动画", error["error"])
+
     def test_packet_agreement_and_drift(self):
         anchors = {("a", bytes([n])): n * 10 for n in range(10)}
         reference = {k: v + 160 for k, v in anchors.items()}

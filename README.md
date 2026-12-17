@@ -9,6 +9,7 @@ MineCut 把一局游戏的多份 Flashback 录像放到同一条时间线上。�
 | 只有一份试音录像，想测导出 | [原生第一人称](#原生第一人称)，加 `--skip-asr` | 对比过实际 MP4 和代理，能离线复用；不必剪片 |
 | 四人实况 | [准备全员素材](#准备全员素材) → [同步与选镜](#同步与选镜) | 每份独立录像都有母版和代理，同一动作在各行对齐 |
 | 要交代全场局势 | [补拍上帝视角](#补拍上帝视角) | 无游戏 HUD，有玩家头顶名字和同步原声 |
+| 要建模、做角色动画或片头 | [方块建模和动画](#方块建模和动画) | 有可编辑工程、模型、预览或动画素材 |
 | 已有分镜或批注 | [分镜与字幕](#分镜与字幕) → [预览与审片](#预览与审片) | 可定位到具体版本、镜头和台词，确认后从母版渲染 |
 
 > **玩家 POV 只用原生 Spectate**。Flashback Director 0.2.0 能开回放、运镜和导出，但不能直接进入 Spectate。由获授权的 Agent 或操作者在 Flashback 界面选择玩家并导出。`mcut prepare` 只导入或复用已确认的原生视角，不启动游戏，缺少任一录制者的素材就停止。
@@ -168,6 +169,41 @@ mcut inspect --from 01:02 --to 01:04 --step 0.25 --players Steve Alex --hd
 
 例如全局 63–66 秒，在晚录 8 秒的 Alex 包中导出 1100–1160 tick。单独的 `renders\god_wide.mp4` **第 0 秒对应全局 63 秒**，分镜仍写 `from: 63, to: 66`。`file` 总从文件开头读，不能用 `from` 在文件内跳转。要去掉前 0.5 秒，先精确裁出新文件或从 1110 tick 重导，再改路径和 `from: 63.5, to: 66`；只改 `from` 会错位。
 
+## 方块建模和动画
+
+`mcut anim` 在独立素材目录或已有项目中运行。用 Blender 的后台 EEVEE 渲染，可单独制作模型、生成角色表演或给实况做插镜。实测环境为 Blender 5.3.1。Windows 自动查找标准安装目录，其他位置可在 `config.json` 设置 `"blenderPath": "D:/Tools/Blender/blender.exe"`。MCprep 可用于在 Blender 界面继续编辑，命令行制作使用内置方块和关节。
+
+```powershell
+mcut anim doctor
+mcut anim list
+mcut anim init hello --action wave --seconds 2
+mcut anim build hello
+mcut anim preview hello
+mcut anim render hello --fps 60
+```
+
+| 想做的内容 | 起点 |
+| --- | --- |
+| 旋转奖杯 | `mcut anim init cup --template trophy` |
+| 自定义方块道具 | `mcut anim init lamp --template block`，编辑 `animations/lamp.json` 后 `mcut anim check lamp` |
+| 使用自己的皮肤 | `mcut anim init host --skin skins/host.png --action shocked_turn`。三像素手臂加 `--slim` |
+| 复用本局玩家 | `mcut anim init cheer --player 玩家ID --action celebrate`，依次找 `skins/<ID>.png` 和录像内的皮肤地址 |
+| 竖屏、透明图层 | 源文件设 `"background": "transparent"`，执行 `mcut anim render hello --size 1080x1920`，使用 `frames_dir` 中的 RGBA PNG |
+
+`build` 生成可编辑的 `scene.blend`、带动作的 `model.glb` 和四视图。`preview` 默认 640×360、15 fps，`render` 默认 1920×1080、30 fps。打开命令返回的 `sheet` 检查拼接和动作，`video` 是无声 MP4。每个版本保存在 `renders/animations/<id>/` 下，场景及贴图相同时复用缓存。编辑 JSON 后再运行对应命令，`--force` 会另存新版。
+
+在分镜中用 `animation` 引用 `render` 实际返回的 MP4 路径。独立片头省略 `from/to`，使用整段文件及其自带声音，跳过实况字幕。同步插镜写全局起止时间，原声与字幕按该段实况映射，视频从文件开头读取。
+
+```yaml
+scenes:
+  - id: awards
+    shots:
+      - {id: opening, animation: renders/animations/cup/render-示例/clip.mp4}
+      - {id: cheer, animation: renders/animations/cheer/render-示例/clip.mp4, from: 60, to: 62, audio: Steve}
+```
+
+Agent 可直接读 [建模技能](.github/skills/minecut-modeling/SKILL.md) 和 [场景格式、开盖动画与手持道具示例](.github/skills/minecut-modeling/references/scene.md)。新机器上，将仓库的 `.github/skills/minecut-modeling` 复制到用户 `~/.codex/skills/`，重启会话后可用 `$minecut-modeling`。
+
 ## 分镜与字幕
 
 在项目根目录创建 `edit.yaml`（也接受 JSON）。下例只依赖 Steve、Alex 两份同步母版，二者都要覆盖全局 60–66 秒。没有台词也可用秒数编排。
@@ -189,7 +225,7 @@ scenes:
       - {id: reaction, pov: Alex, from: 63, to: 66, note: 保留反应}
 ```
 
-- 一镜只选 `pov` 或 `file`。已有上帝视角时可把第二镜替换为 `{id: wide, file: renders/god_wide.mp4, from: 63, to: 66}`。不要填整段回放或代理路径。
+- 一镜只选 `pov`、`file` 或 `animation`。已有上帝视角时可把第二镜替换为 `{id: wide, file: renders/god_wide.mp4, from: 63, to: 66}`。不要填整段回放或代理路径。
 - 可用 `from: u0023.start-1`、`to: u0023.end+2` 锚定真实台词。变速用 `speed: 0.8`。换队时在场景或单镜指定 `phase: r2`。颜色值加引号，给每位出镜玩家和说话人配色。
 - 默认 `audio: pov` 用当前画面自带的声音；在全片、场景或单镜指定 `audio: Steve` 可连续使用 Steve 同步的**整条原声**。示例中的 `wide` 会继承 Steve 的原声；若要用自由镜头自身的录音，在该镜写 `audio: pov`。这不是分轨混音，不要再叠加同一段聊天。
 - 顶层 `subtitle_overrides: {u0023: {text: "这里很安全！"}}` 校对全部出现位置；单镜同名字段只影响该次出现，可用 `color: "#FFD600"` 或 `hidden: true`。字幕颜色按说话人而不是观看者确定。

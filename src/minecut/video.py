@@ -1213,7 +1213,8 @@ def cmd_timeline_render(args: argparse.Namespace) -> None:
             if not tr_path.exists():
                 raise MineCutError(f"转录文件不存在: {tr_path}")
             utterances = load_subtitle_entries(tr_path)
-            has_replay_ts = any(s.get("replay_start_sec") is not None or s.get("start_tick") is not None for s in shots)
+            has_replay_ts = any(s.get("replay_start_sec") is not None or s.get("start_tick") is not None
+                                or s.get("view_type") == "animation" for s in shots)
             if has_replay_ts:
                 mapped_entries = remap_transcript_to_timeline(utterances, shots, layout)
                 subtitle_mode = "transcript_remapped"
@@ -1271,8 +1272,10 @@ def cmd_timeline_render(args: argparse.Namespace) -> None:
         speed = float(shot.get("speed") or 1)
         delta = (first - seg["out_start"]) * speed
         signature = hashlib.sha256(json.dumps([shot, key], sort_keys=True).encode()).hexdigest()
+        standalone = shot.get("view_type") == "animation" and shot.get("replay_start_sec") is None
         review_shots.append({**seg, "file": shot["file"], "signature": signature, "speed": speed,
-                             "in_sec": (shot.get("in_sec") or 0) + delta, "source_start": source_start(shot) + delta,
+                             "in_sec": (shot.get("in_sec") or 0) + delta,
+                             "source_start": None if standalone else source_start(shot) + delta,
                              "out_start": round(first - trim_start, 4), "out_end": round(last - trim_start, 4),
                              "duration": round(last - first, 4)})
     save_json(Path(str(out) + ".review.json"), {"shots": review_shots,

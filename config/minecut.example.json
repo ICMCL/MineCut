@@ -11,6 +11,7 @@
   "windowHeight": 720,
   "ffmpegPath": "ffmpeg",
   "ffprobePath": "ffprobe",
+  "blenderPath": "",
   "asr": {
     "backend": "faster-whisper",
     "model": "small",

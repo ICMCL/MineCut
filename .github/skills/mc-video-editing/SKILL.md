@@ -16,6 +16,7 @@ description: 用 MineCut (mcut) 和 Flashback Director 剪辑 Minecraft 多人�
 | 仅测导出、无剧情或只有试音 | 完成第 1 节，单人入点为 2 的示例：`mcut prepare --spectate Steve=2 --skip-asr`。交付母版、代理、验收帧和已知限制，不写剧情、不发起审片 |
 | 已有全员原生母版 | `mcut prepare --skip-asr` 核对缓存；若需转录，去掉 `--skip-asr`，保留本局指定的 `--voice-replay` |
 | 已有批注 | 跳到第 5 节，先对应审片版本，别用当前时间轴解释旧视频 |
+| 需要角色表演、道具或片头 | 运行 `mcut anim list`，用 `minecut-modeling` 技能建模。`mcut anim build <id>` 检查四视图，`preview` 预览动作，`render` 输出成片素材 |
 
 命令逐条执行，检查退出码和 JSON。环境问题先 `mcut doctor`，参数用 `mcut <子命令> --help`。本次启动的游戏导出完即 `mcut mc stop`，任务中断也要确认是否仍在导出，别关闭用户自己的实例。
 
@@ -120,6 +121,7 @@ scenes:
 
 - `from/to` 写**主包时间**：秒、`"01:03"`、真实台词 `u0023.start-1` / `u0023.end+2`。切换 `phase` 可覆盖队色。`pov` 自动取母版并加铭牌；已有全景可把第二镜换成 `{id: wide, file: renders/god_wide.mp4, from: 63, to: 66}`，文件第 0 秒就是全局 63 秒。
 - `file` 总从文件第 0 秒读取。若要裁掉 `wide` 开头 0.5 秒，先精确裁出新文件或从 1110 tick 重导，改文件名并把全局 `from` 改成 63.5；只改 `from` 不会跳过文件开头。后期变速用单镜 `speed: 0.8`，避免在游戏里重复变速。
+- `animation` 填 `mcut anim render` 返回的 `video` 路径。独立片头省略 `from/to`，只用文件自身声音，跳过实况字幕。同步插镜写全局 `from/to` 和所需的 `audio: 玩家ID`，从素材第 0 秒开始播放。
 - `audio: pov` 默认用画面自带原声。全片、场景或单镜可指定同一玩家连续原声，先确认他能听见相关对话。上例若用自由镜头原声，须在 `wide` 明写 `audio: pov` 覆盖场景的 `audio: Steve`。替换的是整条声音，不是分离人声，不重复叠加语音。
 - 按**说话人**的阶段颜色上字幕。顶层 `subtitle_overrides: {u0023: {text: "这里很安全！"}}` 校对全文，单镜同名字段只影响本次，支持 `color`、`hidden: true`。重转录后核对台词 ID。
 - `mcut timeline build edit.yaml` → `mcut timeline check`。检查 `missing_color_count`、所有错误、句中切断、时间倒退和重叠警告。非空手工时间轴先备份确认，勿擅自 `--replace`。

@@ -1,0 +1,4 @@
+interface:
+  display_name: "MineCut 方块建模与动画"
+  short_description: "用 Blender 制作可编辑的 MC 风格道具、玩家角色和动画插镜"
+  default_prompt: "用 $minecut-modeling 制作一个可编辑的方块模型并渲染动画预览。"

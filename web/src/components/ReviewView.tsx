@@ -431,9 +431,10 @@ export function ReviewView({ data, revision, onSubmitted }: ReviewViewProps) {
                 <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                   <span className="inline-flex items-center gap-1 text-slate-300">
                     <Camera size={14} className="text-indigo-400" /> {targetShot.id}
-                    <span className="text-slate-400">· {targetShot.view_type === "god" ? "上帝视角" : targetShot.pov_player || "第一人称"}</span>
+                    <span className="text-slate-400">· {targetShot.view_type === "animation" ? "动画" :
+                      targetShot.view_type === "god" ? "上帝视角" : targetShot.pov_player || "第一人称"}</span>
                   </span>
-                  {alternatives.length > 0 && (
+                  {targetShot.view_type !== "animation" && alternatives.length > 0 && (
                     <select value="" aria-label="选择替代视角玩家"
                       className="max-w-full rounded-lg border border-indigo-400/40 bg-slate-900 px-2 py-1.5 text-indigo-200"
                       onChange={(e) => quickAction("switch_pov", e.target.value)}>
@@ -445,7 +446,7 @@ export function ReviewView({ data, revision, onSubmitted }: ReviewViewProps) {
                       ))}
                     </select>
                   )}
-                  {targetShot.view_type !== "god" && (
+                  {targetShot.view_type !== "god" && targetShot.view_type !== "animation" && (
                     <button className="review-chip" onClick={() => quickAction("god_view")}>换上帝视角</button>
                   )}
                   <button className="review-chip" onClick={() => quickAction("shorten")}>剪短</button>
