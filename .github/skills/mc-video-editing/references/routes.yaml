@@ -1,0 +1,48 @@
+# 《硫方破壁》实拍坐标。示例用 Steve、Alex 代称蓝队，Lin、Kai 代称红队。
+# 在项目里替换录制者、玩家 ID、时间和机位。eye 为相机眼睛坐标。
+replay: Steve
+shots:
+  # 倒计时阶段看两边，第一球前落到先行动的人身后。
+  - id: serve
+    path:
+      - {at: 1084, eye: [-5, 84, 12], look_at: [0, 65, 0.5], fov: 65, roll: -3}
+      - {at: 1085.55, eye: [4, 81, 10], look_at: [1, 65, 0.5], fov: 67}
+      - {at: 1086.95, eye: [13, 75, 6], look_at: [5, 65.7, 1], fov: 64, roll: 3}
+      - {at: 1087.75, eye: [18, 70, 2], look_at: [7, 65.8, 0.8], fov: 66}
+      - {at: 1088.25, behind: Steve, distance: 2.8, lift: 1.3}
+      - {at: 1088.5, behind: Steve, distance: 0.84, lift: 0.39}
+
+  # 「我怎么防守不了」到「我来防」。两端各留 0.3 秒露出皮肤。
+  - id: pass
+    path:
+      - {at: 1109.35, behind: Steve, distance: 0.94, lift: 0.4}
+      - {at: 1109.65, behind: Steve, distance: 3.8, lift: 2.1}
+      - {at: 1110.45, eye: [9, 75, 9], look_at: [2.5, 65.5, 4.2], fov: 69, roll: -4}
+      - {at: 1111.35, eye: [10, 79, 10], look_at: [2, 65, 3.7], fov: 67, roll: -3}
+      - {at: 1112.2, eye: [13, 76, 9], look_at: [4.7, 65.2, 3.4], fov: 63}
+      - {at: 1113, eye: [16, 70.3, 5.9], look_at: [8, 65.5, 4.4], fov: 65, roll: 2}
+      - {at: 1113.45, behind: Alex, distance: 3.4, lift: 1.5}
+      - {at: 1113.75, behind: Alex, distance: 0.85, lift: 0.4}
+
+  # 从守墙者背后跟到修墙球，紧贴入洞点。只在后期放慢关键一秒。
+  - id: rescue
+    fps: 180
+    path:
+      - {at: 1367.95, behind: Lin, distance: 0.8, lift: 0.35}
+      - {at: 1368.18, behind: Lin, distance: 2.3, lift: 1.8}
+      - {at: 1368.75, eye: [-15, 75, 6], look_at: [-10, 65.5, 0.5], fov: 63, roll: 4}
+      - {at: 1369.2, eye: [-7, 75, 6], look_at: [-5, 65.5, 0], fov: 61, roll: 1}
+      - {at: 1369.52, eye: [-7, 71.3, 4], look_at: [-8, 65.4, -1.45], fov: 55, roll: -2}
+      - {at: 1369.87, eye: [-12, 68.8, 1.6], look_at: [-14.7, 65.55, -3.8], fov: 50, roll: -2}
+      - {at: 1370.15, eye: [-14, 67.3, -1], look_at: [-18, 65.6, -4.8], fov: 53}
+      - {at: 1370.65, eye: [-12, 68.5, -2.5], look_at: [-18, 65.7, -5], fov: 54}
+
+  # 第一帧沿用上条轨迹末帧的时间、机位、朝向和镜头参数，再抬升转向反击者。
+  - id: counter
+    path:
+      - {at: 1370.65, eye: [-12, 68.5, -2.5], look_at: [-18, 65.7, -5], fov: 54}
+      - {at: 1371.25, eye: [-13, 73, 3], look_at: [-16, 65.7, -4.5], fov: 58}
+      - {at: 1372.05, eye: [-12, 81, 9], look_at: [-4, 65.3, -3], fov: 62, roll: 2}
+      - {at: 1372.85, eye: [-8, 76, 0.3], look_at: [0.5, 65.3, -6], fov: 65, roll: 3}
+      - {at: 1373.45, behind: Kai, distance: 4, lift: 2}
+      - {at: 1373.75, behind: Kai, distance: 0.9, lift: 0.42}

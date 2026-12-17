@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__, anim, badges, config, edit, launcher, prepare, project, rushes, studio, video, voice
+from . import __version__, anim, badges, camera, config, edit, launcher, prepare, project, rushes, studio, video, voice
 from .config import (
     EXIT_ERROR,
     EXIT_OK,
@@ -203,6 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     rushes.register(sub)
     video.register_preview(sub)
     anim.register(sub)
+    camera.register(sub)
 
     p_doc = sub.add_parser("doctor", help="环境体检、生效配置查看与本机 HMCL 实例扫描（FFmpeg / ASR / 配置 / MC 预检 / MCP）")
     p_doc.add_argument("project_dir", nargs="?", default=".", help="项目目录（默认当前目录，优先检查项目内 config.json）")

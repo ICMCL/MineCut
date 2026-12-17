@@ -283,12 +283,25 @@ def _cut_sheet(args: argparse.Namespace, root: Path) -> None:
     step = args.step if args.step is not None else 0.1
     if not math.isfinite(step) or step <= 0:
         raise MineCutError("--step 必须为正")
-    sheet = Image.new("RGB", (1920, 416), "#151622")
+    rows = []
+    first, last = seg["out_start"], seg["out_end"]
+    for label, cut in (("IN", first), ("OUT", last)):
+        samples = [cut + i * step for i in (-3, -2, -1, 0, 1, 2)]
+        rows.append((label, cut, samples))
+    if args.motion:
+        # Keep the full move and the fast final approach visible at different time scales.
+        length = last - first
+        frame = 1 / (info["fps"] or 15)
+        travel = [first + length * progress for progress in (.05, .2, .4, .6, .8, .95)]
+        latest = max(first, last - frame)
+        approach = [min(latest, last - min(length, 1.2) * progress) for progress in (1, .8, .6, .4, .2, 0)]
+        rows[1:1] = [("MOVE", first, travel), ("LAND", last, approach)]
+    sheet = Image.new("RGB", (1920, len(rows) * 208), "#151622")
     draw = ImageDraw.Draw(sheet)
     font = ImageFont.load_default(size=16)
     times = []
-    for y, (label, cut) in enumerate([("IN", seg["out_start"]), ("OUT", seg["out_end"])]):
-        row = [round(cut + i * step, 6) for i in (-3, -2, -1, 0, 1, 2)]
+    for y, (label, cut, samples) in enumerate(rows):
+        row = [round(t, 6) for t in samples]
         times.append(row)
         for x, t in enumerate(row):
             left, top = x * 320, y * 208
@@ -296,7 +309,8 @@ def _cut_sheet(args: argparse.Namespace, root: Path) -> None:
                       fill="#ffcb60" if x == 3 else "white", font=font)
             if 0 <= t <= info["duration_sec"] - 1 / (info["fps"] or 15):
                 sheet.paste(_frame(ffmpeg, path, t), (left, top + 26))
-    output = root / (args.output or f"cache/cuts_{safe_filename(args.shot)}.png")
+    prefix = "motion" if args.motion else "cuts"
+    output = root / (args.output or f"cache/{prefix}_{safe_filename(args.shot)}.png")
     if output.suffix.lower() != ".png":
         raise MineCutError("切点看板输出必须是 PNG")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -310,7 +324,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     if args.shot:
         _cut_sheet(args, root)
         return
-    if args.video or args.cut_points:
+    if args.video or args.cut_points or args.motion:
         raise MineCutError("请使用 --shot 指定成片镜头")
     timeline = video.load_timeline(root / "timeline.json")
     lines = transcript(root, timeline)
@@ -390,6 +404,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     group.add_argument("--shot", help="按预览快照查看镜头入点和出点")
     inspect.add_argument("--video", help="切点看板的渲染版本，默认 outputs/preview.mp4")
     inspect.add_argument("--cut-points", action="store_true", help="查看切点前后连续帧（--shot 默认行为）")
+    inspect.add_argument("--motion", action="store_true", help="额外查看镜头全程及落肩前 1.2 秒的连续画面")
     group.add_argument("--from", dest="start")
     inspect.add_argument("--to", dest="end")
     inspect.add_argument("--players", nargs="+")

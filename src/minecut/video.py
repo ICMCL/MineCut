@@ -14,6 +14,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Any, Callable
 
+from . import cinema
 from .config import (
     MineCutError,
     load_binary_paths,
@@ -151,21 +152,46 @@ def normalize_clip(
     audio_start: float = 0,
     draft: bool = False,
     src_has_audio: bool | None = None,
+    quad: dict[str, Any] | None = None,
+    letterbox: float | None = None,
+    landing: bool = False,
+    matte_edges: tuple[bool, bool] = (True, True),
 ) -> dict[str, Any]:
-    cmd = [ffmpeg, "-y"]
-    if in_sec is not None and in_sec > 0:
-        cmd += ["-ss", f"{in_sec:.4f}"]
+    cmd = [ffmpeg, "-y", "-nostdin"]
+    duration = None
     if out_sec is not None:
         start = in_sec or 0.0
         dur = out_sec - start
         if dur <= 0:
             raise ValueError(f"片段 {src.name} 的 out_sec ({out_sec}) 必须大于 in_sec ({start})")
-        cmd += ["-t", f"{dur:.4f}"]
-    cmd += ["-i", str(src)]
-
-    if badge_path is not None:
-        cmd += ["-i", str(badge_path)]
-    audio_index = 2 if badge_path is not None else 1
+        duration = dur / speed
+    if (quad or landing or letterbox is not None) and duration is None:
+        raise MineCutError("四屏、落点提示或电影黑边需要明确的镜头结束时间")
+    # Slow down on the source timebase before sampling at the delivery frame rate.
+    # Reducing 240 fps to 60 first would discard 3 of every 4 frames in a 0.25x shot.
+    filters = []
+    if abs(speed - 1.0) > 1e-4:
+        filters += ["settb=AVTB", f"setpts=(PTS-STARTPTS)/{speed:.8f}"]
+    filters += [f"fps={fps}", f"scale={width}:{height}:force_original_aspect_ratio=decrease",
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black", "setsar=1"]
+    if duration is not None and (speed != 1 or quad):
+        # VFR rounding and a fractional final frame can otherwise truncate the last beat.
+        filters += [f"tpad=stop_mode=clone:stop={math.ceil(1 / speed) + 1}",
+                    f"trim=end_frame={max(1, round(duration * fps))}"]
+    graph = ",".join(filters)
+    if quad:
+        graph = cinema.quad_graph(cmd, quad, graph, duration, width, height, fps, speed)
+        audio_index = 2 * len(quad["views"])
+    else:
+        if in_sec:
+            cmd += ["-ss", f"{in_sec:.6f}"]
+        if duration is not None:
+            cmd += ["-t", f"{dur:.6f}"]
+        cmd += ["-i", str(src)]
+        graph = "[0:v]" + graph
+        if badge_path is not None:
+            cmd += ["-i", str(badge_path)]
+        audio_index = 2 if badge_path is not None else 1
     audio_filters = ["aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"]
     if audio_src:
         if out_sec is None:
@@ -175,27 +201,26 @@ def normalize_clip(
         if src_has_audio is None:
             src_has_audio = probe_media(src)["has_audio"]
         if src_has_audio:
-            audio_index = 0
+            audio_index = 2 * quad["enter"] if quad else 0
         else:
             cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
 
-    v_filters = [
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease",
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black",
-        f"fps={fps}",
-        "setsar=1",
-    ]
     if abs(speed - 1.0) > 1e-4:
-        v_filters.append(f"setpts=PTS/{speed:.6f}")
         audio_filters.append(build_atempo_chain(speed))
+        if duration is not None:
+            audio_filters += ["apad", f"atrim=end_sample={round(duration * 48000)}"]
 
-    if badge_path is not None:
+    if letterbox is not None:
+        graph += cinema.letterbox_graph(width, height, fps, duration, letterbox, matte_edges)
+    if badge_path is not None and not quad:
         overlay = badge_overlay_expr(badge_position, margin_y=badge_margin_y)
         badge_filter = f"scale=iw*{height}/1080:-1" if draft else "null"
-        graph = f"[0:v]{','.join(v_filters)}[base];[1:v]{badge_filter}[badge];[base][badge]overlay={overlay}:format=auto[vout]"
-        cmd += ["-filter_complex", graph, "-map", "[vout]"]
-    else:
-        cmd += ["-map", "0:v:0", "-vf", ",".join(v_filters)]
+        if landing:
+            # Introduce the new player's badge before the POV handoff, on the output clock.
+            reveal = max(0, duration - min(1.2, duration / 2))
+            overlay += f":enable='gte(t,{reveal:.6f})'"
+        graph += f"[base];[1:v]{badge_filter}[badge];[base][badge]overlay={overlay}:format=auto"
+    cmd += ["-filter_complex", graph + "[vout]", "-map", "[vout]"]
     cmd += ["-map", f"{audio_index}:a:0"]
     cmd += ["-af", ",".join(audio_filters)] if audio_src or src_has_audio else ["-shortest"]
 
@@ -221,6 +246,10 @@ def _compute_norm_cache_key(
     badge_margin_y: int,
     audio_src: Path | None = None,
     audio_start: float = 0,
+    quad: dict[str, Any] | None = None,
+    letterbox: float | None = None,
+    landing: bool = False,
+    matte_edges: tuple[bool, bool] = (True, True),
 ) -> str:
     st = src.stat()
     payload: dict[str, Any] = {
@@ -236,6 +265,19 @@ def _compute_norm_cache_key(
         "badge_position": badge_position,
         "badge_margin_y": badge_margin_y,
     }
+    if speed != 1:
+        payload["retime_before_fps"] = True
+    if letterbox is not None:
+        payload["letterbox"] = letterbox
+        payload["matte_edges"] = matte_edges
+    if landing:
+        payload["landing"] = True
+    if quad:
+        from .proxies import fingerprint
+
+        views = [dict(view, file=fingerprint(view["file"]), badge=fingerprint(view["badge"]))
+                 for view in quad["views"]]
+        payload["quad"] = dict(quad, views=views)
     if audio_src:
         ast = audio_src.stat()
         payload["audio"] = [str(audio_src), ast.st_mtime_ns, ast.st_size, audio_start]
@@ -263,7 +305,7 @@ def compute_shot_layout(
             "id": shots[0].get("id", "shot_0"),
             "label": shots[0].get("scene") or shots[0].get("id", "shot_0"),
             "view_type": shots[0].get("view_type", "pov"),
-            "pov_player": shots[0].get("pov_player", ""),
+            "pov_player": shots[0].get("pov_player") or shots[0].get("clip_player", ""),
             "note": shots[0].get("note", ""),
             "out_start": 0.0,
             "out_end": round(elapsed, 3),
@@ -293,7 +335,7 @@ def compute_shot_layout(
                 "id": shots[idx].get("id", f"shot_{idx}"),
                 "label": shots[idx].get("scene") or shots[idx].get("id", f"shot_{idx}"),
                 "view_type": shots[idx].get("view_type", "pov"),
-                "pov_player": shots[idx].get("pov_player", ""),
+                "pov_player": shots[idx].get("pov_player") or shots[idx].get("clip_player", ""),
                 "note": shots[idx].get("note", ""),
                 "out_start": round(out_start, 3),
                 "out_end": round(elapsed, 3),
@@ -348,7 +390,7 @@ def remap_transcript_to_timeline(
             item = {
                 "source_id": str(u.get("id") or ""),
                 "shot_id": str(shot.get("id") or ""),
-                "pov_player": str(shot.get("pov_player") or ""),
+                "pov_player": str(shot.get("pov_player") or shot.get("clip_player") or ""),
                 "start": round(mapped_s, 3),
                 "end": round(mapped_e, 3),
                 "speaker": str(u.get("speaker") or u.get("mc_id") or u.get("uuid") or ""),
@@ -809,6 +851,13 @@ def cmd_timeline_replace(args: argparse.Namespace) -> None:
     if target is None:
         raise MineCutError(f"未找到 shot id: {args.id}")
 
+    if target.get("quad") and (args.file or args.view_type or args.badge):
+        raise MineCutError("四屏素材请在分镜中修改并重新 build，切回单人请用 switch-pov")
+    if (target.get("clip_player") or target.get("land_on") or target.get("lift_from")) and (args.file or args.view_type):
+        target.pop("clip_player", None)
+        target.pop("land_on", None)
+        target.pop("lift_from", None)
+        target["badge"] = ""
     if args.pov_player and args.pov_player != target.get("pov_player") and not args.file:
         from .edit import switch
 
@@ -1067,7 +1116,7 @@ def cmd_timeline_render(args: argparse.Namespace) -> None:
 
     draft = getattr(args, "draft", False)
     probe = cached_probe(base_dir)
-    if data.get("storyboard"):
+    if data.get("storyboard") or any(s.get("quad") for s in shots):
         report = check(base_dir, data, probe=probe)
         if report["errors"]:
             raise MineCutError("; ".join(report["errors"]))
@@ -1084,6 +1133,8 @@ def cmd_timeline_render(args: argparse.Namespace) -> None:
     fps = float(data.get("fps") or 60)
     out = resolve_output_path(args.output, base_dir)
     sources = {resolve_rel_path(s[k], base_dir) for s in shots for k in ("file", "audio_file") if s.get(k)}
+    sources.update(resolve_rel_path(v["file"], base_dir) for s in shots
+                   for v in s.get("quad", {}).get("views", []))
     if out in sources:
         raise MineCutError("不能覆盖镜头源文件")
     if not data.get("storyboard"):
@@ -1091,6 +1142,7 @@ def cmd_timeline_render(args: argparse.Namespace) -> None:
             validate_clip(path)
     origin = trim_start = 0.0
     trim_end = None
+    matte_edges = cinema.matte_edges(shots)
     if draft:
         scale = min(1.0, 640 / width, 360 / height)
         width, height, fps = int(width * scale / 2) * 2, int(height * scale / 2) * 2, min(15, fps)
@@ -1118,7 +1170,12 @@ def cmd_timeline_render(args: argparse.Namespace) -> None:
         src = resolve_rel_path(s["file"], base_dir)
         if not src.exists():
             raise MineCutError(f"镜头 {s['id']} 的素材文件不存在: {src}")
-        if draft and s.get("view_type") == "pov":
+        quad = None
+        if s.get("quad"):
+            quad = cinema.quad_inputs(base_dir, s["quad"], source_start(s), proxy_for if draft else None)
+            src = quad["views"][quad["enter"]]["file"]
+            proxy_hits += sum(v["proxy"] for v in quad["views"])
+        elif draft and s.get("view_type") == "pov":
             proxy = proxy_for(src)
             if proxy:
                 src = proxy
@@ -1140,11 +1197,13 @@ def cmd_timeline_render(args: argparse.Namespace) -> None:
         if not 0.05 <= speed <= 100:
             raise MineCutError(f"{s['id']}: 无效速度 {speed}")
         margin = 8 if draft else 24
+        edges = matte_edges.get(s["id"], (True, True))
 
         cache_key = _compute_norm_cache_key(
             src, width, height, fps, in_sec, out_sec, speed,
             badge_path=badge_p, badge_position=badge_pos, badge_margin_y=margin,
-            audio_src=audio_src, audio_start=audio_start,
+            audio_src=audio_src, audio_start=audio_start, quad=quad, letterbox=s.get("letterbox"),
+            landing=bool(s.get("land_on")), matte_edges=edges,
         )
         cache_keys.append(cache_key)
         cached_dst = norm_cache_dir / f"{safe_filename(str(s['id']), 'shot')}_{cache_key}.mp4"
@@ -1158,6 +1217,7 @@ def cmd_timeline_render(args: argparse.Namespace) -> None:
                     badge_path=badge_p, badge_position=badge_pos, badge_margin_y=margin,
                     audio_src=audio_src, audio_start=audio_start, draft=draft,
                     src_has_audio=None if audio_src else probe(src)["has_audio"],
+                    quad=quad, letterbox=s.get("letterbox"), landing=bool(s.get("land_on")), matte_edges=edges,
                 )
                 pending.replace(cached_dst)
 

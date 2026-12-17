@@ -209,7 +209,8 @@ class TestMineCutCore(unittest.TestCase):
 
     def test_external_project_lifecycle_and_safe_timeline_init(self) -> None:
         with tempfile.TemporaryDirectory(prefix="minecut_ext_") as tmp:
-            tmp_root = Path(tmp)
+            # Windows may expose TEMP through an 8.3 alias while mcut returns resolved paths.
+            tmp_root = Path(tmp).resolve()
             proj = tmp_root / "ep01"
             proj.mkdir()
 
@@ -652,7 +653,7 @@ class TestMineCutCore(unittest.TestCase):
 
     def test_native_spectate_is_required_and_not_replaced_on_force(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            proj = Path(tmp)
+            proj = Path(tmp).resolve()
             _make_synthetic_replay_zip(proj / "Steve.zip", mc_id="Steve")
             config.save_json(proj / "project.json", {"players": [{"mc_id": "Steve", "replay_zip": "Steve.zip"}]})
             raw = proj / "renders" / "spectate_tick2_Steve.mp4"
@@ -683,7 +684,7 @@ class TestMineCutCore(unittest.TestCase):
 
     def test_prepare_voice_replay_switch_updates_timeline_and_rebuilds_transcript(self) -> None:
         with tempfile.TemporaryDirectory(prefix="minecut_prep_voice_") as tmp:
-            proj = Path(tmp)
+            proj = Path(tmp).resolve()
             for name in ("Steve", "Alex"):
                 _make_synthetic_replay_zip(proj / f"{name}.zip", mc_id=name)
             config.save_json(proj / "project.json", {"players": [{"mc_id": "Steve", "replay_zip": "Steve.zip"}]})
@@ -717,7 +718,7 @@ class TestMineCutCore(unittest.TestCase):
 
     def test_auto_mc_version_matching_metadata_only_and_null_config_inheritance(self) -> None:
         with tempfile.TemporaryDirectory(prefix="minecut_vermatch_") as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             def instance(name, **metadata):
                 folder = root / ".minecraft" / "versions" / name
                 (folder / "mods").mkdir(parents=True)
@@ -906,7 +907,7 @@ class TestMineCutCore(unittest.TestCase):
 
     def test_corrected_replay_owner_and_edits_from_another_directory(self) -> None:
         with tempfile.TemporaryDirectory(prefix="minecut_reg_") as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             proj = root / "nested" / "ep_reg"
             other_cwd = root / "elsewhere"
             other_cwd.mkdir()

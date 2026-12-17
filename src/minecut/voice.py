@@ -17,7 +17,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from .config import load_asr_config, resolve_project_file, safe_filename, save_json
+from .config import MineCutError, load_asr_config, resolve_project_file, safe_filename, save_json
 
 
 VOICE_ACTION_RAW = "flashback:action/simple_voice_chat_sound_optional"
@@ -1132,6 +1132,138 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
+def _track_levels(root: Path, track: dict[str, Any]) -> dict[str, Any]:
+    """Count active 20 ms windows at the extractor's default PCM gate, excluding pauses."""
+    import numpy as np
+
+    full = root / (track.get("wav_path") or "")
+    active_samples = 0
+    energy = 0.0
+    peak = 0
+    missing = 0
+    for seg in track.get("segments", []):
+        path = root / (seg.get("wav_path") or "")
+        separate = path.is_file()
+        if not separate and not full.is_file():
+            missing += 1
+            continue
+        source = path if separate else full
+        with wave.open(str(source), "rb") as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, SAMPLE_RATE):
+                raise MineCutError(f"请使用 voice extract 导出的单声道 48 kHz PCM WAV: {source}")
+            if separate:
+                frames = wav.getnframes()
+            else:
+                start = int(seg["start_sec"] * SAMPLE_RATE)
+                wav.setpos(start)
+                frames = int(seg["end_sec"] * SAMPLE_RATE) - start
+            samples = np.frombuffer(wav.readframes(frames), dtype="<i2").astype(np.float64)
+        if not samples.size or samples.size != frames:
+            missing += 1
+            continue
+        peak = max(peak, float(np.max(np.abs(samples))))
+        starts = np.arange(0, samples.size, SAMPLE_RATE // 50)
+        counts = np.diff(np.append(starts, samples.size))
+        powers = np.add.reduceat(samples * samples, starts)
+        active = powers >= 120**2 * counts
+        active_samples += int(counts[active].sum())
+        energy += float(powers[active].sum())
+
+    rms_dbfs = None
+    if active_samples and not missing:
+        rms_dbfs = round(float(10 * np.log10(energy / active_samples / 32768**2)), 2)
+    return {
+        "active_sec": round(active_samples / SAMPLE_RATE, 3) if not missing else None,
+        "active_rms_dbfs": rms_dbfs,
+        "peak_dbfs": round(float(20 * np.log10(peak / 32768)), 2) if peak and not missing else None,
+        "missing_segments": missing,
+    }
+
+
+def _report_windows(root: Path, data: dict[str, Any]) -> tuple[list, list[str]]:
+    from . import edit, video
+
+    windows = []
+    unmapped = []
+    for shot, layout in zip(data.get("shots", []), video.planned_layout(root, data)):
+        if shot.get("replay_start_sec") is None and shot.get("start_tick") is None:
+            unmapped.append(shot["id"])
+            continue
+        start = edit.source_start(shot)
+        speed = shot.get("speed", 1)
+        length = (shot["out_sec"] - (shot.get("in_sec") or 0)
+                  if shot.get("out_sec") is not None else layout["duration"] * speed)
+        windows.append((shot["id"], start, start + length, layout["out_start"], speed))
+    return windows, unmapped
+
+
+def cmd_report(args: argparse.Namespace) -> None:
+    """Match original words, including fragments omitted by the subtitle renderer."""
+    from . import rushes, video
+
+    root = Path.cwd()
+    manifest = rushes.read_json(root / args.manifest)
+    data = video.load_timeline(root / args.timeline) if args.timeline else {}
+    transcript = root / (args.transcript or data.get("transcript") or "voice/transcript.json")
+    has_transcript = transcript.is_file()
+    if not has_transcript and (args.find or args.transcript or data.get("transcript")):
+        raise MineCutError(f"找不到转录文件: {transcript}")
+    doc = rushes.read_json(transcript) if has_transcript else []
+    lines = doc.get("utterances") if isinstance(doc, dict) else doc
+    if not isinstance(lines, list):
+        raise MineCutError("请传入原始 transcript.json")
+    sources = {(root / item["replay"]).resolve() for item in (manifest, data, doc)
+               if isinstance(item, dict) and item.get("replay")}
+    if len(sources) > 1:
+        raise MineCutError("分轨、台词和时间轴的主回放不一致，请先核对语音包")
+
+    windows, unmapped = _report_windows(root, data)
+    by_uuid, by_key = load_project_player_lookup(root / "project.json")
+    names = {t["uuid"].lower(): t["mc_id"] for t in manifest["tracks"] if t.get("uuid")}
+    totals: dict[str, int] = {}
+    selected: dict[str, int] = {}
+    matches = []
+    for line in lines:
+        uid = (line.get("uuid") or "").lower()
+        name = names.get(uid) or line.get("mc_id") or line.get("speaker")
+        totals[name] = totals.get(name, 0) + 1
+        # A sentence may span several cameras. Count it once and retain every cut for review.
+        uses = []
+        for shot_id, start, end, at, speed in windows:
+            first, last = max(start, line["start"]), min(end, line["end"])
+            if first < last:
+                uses.append({
+                    "shot_id": shot_id,
+                    "start": round(at + (first - start) / speed, 3),
+                    "end": round(at + (last - start) / speed, 3),
+                })
+        if uses:
+            selected[name] = selected.get(name, 0) + 1
+        if args.find and args.find.casefold() in line["text"].casefold():
+            matches.append({
+                "id": line.get("id"), "speaker": name, "text": line["text"],
+                "start": line["start"], "end": line["end"], "uses": uses if windows else None,
+            })
+    speakers = []
+    for track in manifest["tracks"]:
+        uid = (track.get("uuid") or "").lower()
+        name = track["mc_id"]
+        player = by_uuid.get(uid) or by_key.get(name.lower()) or track
+        speakers.append({
+            "mc_id": name,
+            "nickname": player.get("nickname") or name,
+            "segments": len(track.get("segments", [])),
+            "utterances": totals.get(name, 0) if has_transcript else None,
+            "selected_utterances": selected.get(name, 0) if windows and has_transcript else None,
+            **_track_levels(root, track),
+        })
+    report = {
+        "ok": True, "speakers": speakers, "mapped_shots": len(windows), "unmapped_shots": unmapped,
+        "matches": sorted(matches, key=lambda m: m["start"]),
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 def cmd_extract(args: argparse.Namespace) -> None:
     proj_path = Path(args.project) if args.project else None
     manifest, _ = run_extract_core(
@@ -1270,6 +1402,13 @@ def register_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser
     p_ins = sub.add_parser("inspect", help="检测录制包中的玩家列表与 Simple Voice Chat 发言区间")
     p_ins.add_argument("replay", help="Flashback .zip 路径")
     p_ins.set_defaults(func=cmd_inspect)
+
+    report = sub.add_parser("report", help="统计原始分轨的活跃时长和电平，核对剪入的台词及旧称呼")
+    report.add_argument("--manifest", default="voice/voice_manifest.json")
+    report.add_argument("--transcript", help="原始转录 JSON，默认使用时间轴指定的转录")
+    report.add_argument("--timeline", help="可选时间轴 JSON，按回放时间核对入选台词")
+    report.add_argument("--find", help="在原始台词中查找称呼并列出对应的成片区间")
+    report.set_defaults(func=cmd_report)
 
     p_ext = sub.add_parser("extract", help="按说话人 UUID 无串音拆出分段 48kHz WAV 语音（避免生成巨型空白整轨）")
     p_ext.add_argument("replay", help="Flashback .zip 路径")

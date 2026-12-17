@@ -108,7 +108,7 @@ ffmpeg -hide_banner -nostdin -ss 4 -t 6 -i renders\spectate_tick2_Steve.mp4 -map
 | Chat / Boss Bar / Title Text / Scoreboard / Action Bar / Hotbar | 全开；计分板在右侧，Boss Bar 在顶部 | **逐项关闭**，不要以隐藏全部玩家代替 |
 | Render Entities / Players / Nametags | 开，尊重游戏原有可见性 | **全开，保留人物头顶名字** |
 | 声音、时间、天气 | 保留同步游戏声与语音，不改昼夜天气 | 同左，不加音效 |
-| 后期 | 按分镜加视角铭牌、对白字幕 | 不加视角铭牌；对白字幕仍按分镜处理 |
+| 后期 | 按分镜加视角铭牌、对白字幕 | 全景保留场内名字，落肩可用 `land_on` 预告接手者。对白字幕按说话人显示 |
 
 **一次实测为何值得记住**：在 MC 26.3 / Flashback 0.50.0 / Director 0.2.0 的一份 457 tick 录像中，tick 0 没有玩家，tick 2 才能旁观。从 0 导出得到 22.85 秒的固定镜头；暂停在 2、标入点再旁观，导出 2–457 才保留了真实第一人称。**2 不是通用起点**。20 ticks 为一秒，22.75 秒的原始导出经 MineCut 在开头补 0.1 秒首帧与静音，对齐为 22.85 秒、1371 帧。补的是时间，不是还原缺失动作。
 
@@ -167,7 +167,26 @@ mcut inspect --from 01:02 --to 01:04 --step 0.25 --players Steve Alex --hd
 
 只在玩家视角交代不清空间关系时补拍。用包含现场的录像，以该包的本地 tick 导出。使用[自由视角配方](.github/skills/mc-video-editing/references/camera-recipes.md)中的 Director 参数：退出 Spectate，关闭六项游戏 HUD，保留实体、玩家、头顶名牌和正常原声。不要依赖全局 `No GUI`，以免连名字一起关掉。检查首、中、尾和最终 MP4，再恢复原来的 Visuals 和实体设置。
 
-例如全局 63–66 秒，在晚录 8 秒的 Alex 包中导出 1100–1160 tick。单独的 `renders\god_wide.mp4` **第 0 秒对应全局 63 秒**，分镜仍写 `from: 63, to: 66`。`file` 总从文件开头读，不能用 `from` 在文件内跳转。要去掉前 0.5 秒，先精确裁出新文件或从 1110 tick 重导，再改路径和 `from: 63.5, to: 66`；只改 `from` 会错位。
+例如全局 63–66 秒，在晚录 8 秒的 Alex 包中导出 1100–1160 tick。写 `{id: wide, file: renders/god_wide.mp4, origin: 63, from: 63.5, to: 66}`，从该文件第 0.5 秒开始播放。`origin` 表示文件首帧的全局秒数，省略时沿用从文件开头读的行为。
+
+### 从 A 的肩后飞到 B
+
+从 [实拍运镜样例](.github/skills/mc-video-editing/references/routes.yaml) 选一条轨迹，按本局替换玩家、时间与机位。首尾 `behind` 跟随玩家姿态，中段用 `eye` 与 `look_at` 拍到两人交接的动作。编排、采集环境与调参见[自由视角配方](.github/skills/mc-video-editing/references/camera-recipes.md)。
+
+```powershell
+mcut camera plan routes.yaml
+mcut camera shoot cache/cameras.json pass
+```
+
+在 `edit.yaml` 中写 `{id: handoff, camera: pass}`，自动取已拍的文件、预留时间、离肩与落肩玩家。顶层 `camera_plan` 默认 `cache/cameras.json`。给接手玩家指定阶段颜色，落肩和下一镜使用相同的 `badge_position`。剪入点和出点可用 `from/to` 在动作区间内微调。末端裁短时取消提前亮出的铭牌。
+
+```powershell
+mcut timeline build edit.yaml
+mcut preview --shot handoff --context 2 -o outputs/pass.mp4
+mcut inspect --shot handoff --motion --video outputs/pass.mp4
+```
+
+看四行图分别检查切出、全程站位、最后 1.2 秒和切入。需要同时看多路时用 `quad` 展开四个同步视角，`enter` 与 `exit` 指向前后的全屏玩家。相邻直切的同场景镜头写同一个 `letterbox: 2.39`，黑边在慢放段只开合一次。具体分镜见[多人比赛剪辑](.github/skills/mc-video-editing/references/cinematic-edit.md)。
 
 ## 方块建模和动画
 
@@ -225,9 +244,10 @@ scenes:
       - {id: reaction, pov: Alex, from: 63, to: 66, note: 保留反应}
 ```
 
-- 一镜只选 `pov`、`file` 或 `animation`。已有上帝视角时可把第二镜替换为 `{id: wide, file: renders/god_wide.mp4, from: 63, to: 66}`。不要填整段回放或代理路径。
+- 一镜只选 `pov`、`file`、`camera`、`quad` 或 `animation`。已有上帝视角时可把第二镜替换为 `{id: wide, file: renders/god_wide.mp4, from: 63, to: 66}`。局部原生 POV 用 `file`、`origin` 和 `player`。
 - 可用 `from: u0023.start-1`、`to: u0023.end+2` 锚定真实台词。变速用 `speed: 0.8`。换队时在场景或单镜指定 `phase: r2`。颜色值加引号，给每位出镜玩家和说话人配色。
-- 默认 `audio: pov` 用当前画面自带的声音；在全片、场景或单镜指定 `audio: Steve` 可连续使用 Steve 同步的**整条原声**。示例中的 `wide` 会继承 Steve 的原声；若要用自由镜头自身的录音，在该镜写 `audio: pov`。这不是分轨混音，不要再叠加同一段聊天。
+- 默认 `audio: pov` 用当前画面自带的声音。可在全片、场景或单镜指定 `audio: Steve` 贯穿换人过程，或用 `audio: {file: work/mix.wav, origin: 0}` 替换整条声音。独立动画只使用本镜声音设置。
+- `mcut voice report` 对比各人的原始分轨活跃时长、电平和台词数。加 `--timeline timeline.json --find 旧称呼` 查原始台词在镜头中的位置。独立预混片段会列在 `unmapped_shots` 中，需按用声表或实际音频复核。
 - 顶层 `subtitle_overrides: {u0023: {text: "这里很安全！"}}` 校对全部出现位置；单镜同名字段只影响该次出现，可用 `color: "#FFD600"` 或 `hidden: true`。字幕颜色按说话人而不是观看者确定。
 
 ```powershell
